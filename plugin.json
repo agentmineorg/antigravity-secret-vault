@@ -1,0 +1,29 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "secret-vault",
+  "displayName": "Secret Vault",
+  "version": "0.2.0",
+  "description": "Zero-exposure secret manager and inline masked MCP App card to request, store, and safely inject API keys without exposing them to the model.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Open Secret Vault so I can manage my API keys",
+    "Ask me securely for my GEMINI_API_KEY using Secret Vault",
+    "List which secrets are currently configured in Secret Vault"
+  ],
+  "author": {
+    "name": "g8d3",
+    "url": "https://github.com/g8d3"
+  },
+  "homepage": "https://github.com/g8d3/antigravity-secret-vault#readme",
+  "repository": "https://github.com/g8d3/antigravity-secret-vault",
+  "license": "MIT",
+  "keywords": [
+    "secrets",
+    "security",
+    "api-keys",
+    "vault",
+    "mcp-app",
+    "zero-exposure",
+    "credentials"
+  ]
+}
