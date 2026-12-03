@@ -22112,6 +22112,93 @@ var SecretVaultStore = class {
       updatedAt: totp?.updatedAt || null
     };
   }
+  listPasskeys() {
+    const data = readRawVault(this.vaultPath);
+    const list = Array.isArray(data.security?.passkeys) ? data.security.passkeys : [];
+    return list.map((p) => ({
+      credentialId: p.credentialId,
+      label: p.label || "Passkey",
+      rpId: p.rpId || "",
+      signCount: Number(p.signCount || 0),
+      createdAt: p.createdAt || null,
+      lastUsedAt: p.lastUsedAt || null
+    }));
+  }
+  getPasskeyRecord(credentialId) {
+    const data = readRawVault(this.vaultPath);
+    const list = Array.isArray(data.security?.passkeys) ? data.security.passkeys : [];
+    return list.find((p) => p.credentialId === credentialId) || null;
+  }
+  addPasskey({ credentialId, label = "Phone Passkey", publicKeyPem, rpId, signCount = 0 }) {
+    const data = readRawVault(this.vaultPath);
+    const keyBuf = loadOrCreateMasterKey(this.vaultPath, { createIfMissing: true });
+    const keyId = data.keyId || computeKeyId(keyBuf);
+    const existing = Array.isArray(data.security?.passkeys) ? data.security.passkeys : [];
+    const filtered = existing.filter((p) => p.credentialId !== credentialId);
+    const now = (/* @__PURE__ */ new Date()).toISOString();
+    filtered.push({
+      credentialId,
+      label: String(label || "Phone Passkey").trim().slice(0, 64),
+      publicKeyPem,
+      rpId,
+      signCount: Number(signCount || 0),
+      createdAt: now,
+      lastUsedAt: null
+    });
+    writeRawVault(this.vaultPath, {
+      version: VAULT_VERSION,
+      cipher: VAULT_CIPHER,
+      keyId,
+      security: {
+        ...data.security || {},
+        passkeys: filtered
+      },
+      secrets: data.secrets
+    });
+    return { ok: true, credentialId, label, rpId, createdAt: now };
+  }
+  updatePasskeyUsage(credentialId, nextSignCount) {
+    const data = readRawVault(this.vaultPath);
+    const list = Array.isArray(data.security?.passkeys) ? data.security.passkeys : [];
+    let changed = false;
+    const now = (/* @__PURE__ */ new Date()).toISOString();
+    const updated = list.map((p) => {
+      if (p.credentialId !== credentialId) return p;
+      changed = true;
+      return { ...p, signCount: Number(nextSignCount || 0), lastUsedAt: now };
+    });
+    if (changed) {
+      writeRawVault(this.vaultPath, {
+        version: data.version || VAULT_VERSION,
+        cipher: data.cipher || VAULT_CIPHER,
+        keyId: data.keyId || null,
+        security: {
+          ...data.security || {},
+          passkeys: updated
+        },
+        secrets: data.secrets
+      });
+    }
+  }
+  removePasskey(credentialId) {
+    const data = readRawVault(this.vaultPath);
+    const list = Array.isArray(data.security?.passkeys) ? data.security.passkeys : [];
+    const next = list.filter((p) => p.credentialId !== credentialId);
+    const deleted = next.length !== list.length;
+    if (deleted) {
+      writeRawVault(this.vaultPath, {
+        version: data.version || VAULT_VERSION,
+        cipher: data.cipher || VAULT_CIPHER,
+        keyId: data.keyId || null,
+        security: {
+          ...data.security || {},
+          passkeys: next
+        },
+        secrets: data.secrets
+      });
+    }
+    return { ok: true, credentialId, deleted };
+  }
   createTotpSetup(account = "VaultAdmin") {
     const secretBase32 = generateTotpSecret();
     const otpauthUri = buildOtpAuthUri({ secret: secretBase32, account });

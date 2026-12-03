@@ -6,12 +6,518 @@ import os3 from "node:os";
 import path4 from "node:path";
 
 // src/proxy-daemon.mjs
-import crypto4 from "node:crypto";
+import crypto5 from "node:crypto";
 import fs3 from "node:fs";
 import http from "node:http";
 import https from "node:https";
 import path3 from "node:path";
 import tls from "node:tls";
+
+// src/admin-ui.mjs
+function renderAdminConsoleHtml() {
+  return `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>Secret Vault Admin</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0b1120;
+      --card: #131c31;
+      --card2: #0f172a;
+      --border: rgba(148, 163, 184, 0.22);
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+      --accent: #38bdf8;
+      --primary: #2563eb;
+      --ok: #34d399;
+      --danger: #f87171;
+      --warn: #fbbf24;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      font-size: 14px;
+      line-height: 1.45;
+      padding: 16px;
+      padding-bottom: 48px;
+    }
+    .wrap { max-width: 680px; margin: 0 auto; display: flex; flex-direction: column; gap: 14px; }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .row { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+    .title { font-size: 18px; font-weight: 700; margin: 0; }
+    .subtitle { font-size: 12.5px; color: var(--muted); }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    .btn {
+      padding: 10px 14px;
+      border-radius: 10px;
+      border: 1px solid transparent;
+      font-size: 13.5px;
+      font-weight: 600;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+    }
+    .btn.full { width: 100%; }
+    .btn.primary { background: var(--primary); color: #fff; }
+    .btn.secondary { background: transparent; border-color: var(--border); color: var(--text); }
+    .btn.danger { background: rgba(239, 68, 68, 0.16); border-color: rgba(248, 113, 113, 0.4); color: var(--danger); }
+    .btn.small { padding: 6px 10px; font-size: 12px; border-radius: 8px; }
+    .btn:disabled { opacity: 0.55; cursor: not-allowed; }
+    .input {
+      width: 100%;
+      padding: 10px 12px;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      background: var(--card2);
+      color: var(--text);
+      font-size: 14px;
+      outline: none;
+    }
+    .input:focus { border-color: var(--accent); }
+    label { font-size: 11.5px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); display: block; margin-bottom: 4px; }
+    .field { display: flex; flex-direction: column; gap: 4px; }
+    .banner { padding: 10px 12px; border-radius: 10px; font-size: 13px; }
+    .banner.ok { background: rgba(16, 185, 129, 0.14); border: 1px solid rgba(16, 185, 129, 0.35); color: var(--ok); }
+    .banner.err { background: rgba(239, 68, 68, 0.14); border: 1px solid rgba(239, 68, 68, 0.35); color: var(--danger); }
+    .banner.info { background: rgba(56, 189, 248, 0.12); border: 1px solid rgba(56, 189, 248, 0.3); color: var(--accent); }
+    .item {
+      background: var(--card2);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px 12px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .badge {
+      display: inline-block;
+      padding: 2px 7px;
+      border-radius: 6px;
+      font-size: 11.5px;
+      background: rgba(56, 189, 248, 0.14);
+      color: var(--accent);
+      margin-right: 4px;
+      margin-top: 3px;
+    }
+    .badge.ok { background: rgba(16, 185, 129, 0.16); color: var(--ok); }
+    .badge.danger { background: rgba(239, 68, 68, 0.18); color: var(--danger); }
+    .badge.warn { background: rgba(245, 158, 11, 0.16); color: var(--warn); }
+    .tabs { display: flex; gap: 6px; overflow-x: auto; }
+    .tab {
+      background: transparent;
+      border: 1px solid var(--border);
+      color: var(--muted);
+      padding: 7px 12px;
+      border-radius: 9px;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .tab.active { background: rgba(56, 189, 248, 0.14); border-color: rgba(56, 189, 248, 0.4); color: var(--text); }
+    .hidden { display: none !important; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="card">
+      <div class="row">
+        <div>
+          <h1 class="title">Secret Vault Admin</h1>
+          <div class="subtitle" id="status-line">Connecting to secret-vaultd\u2026</div>
+        </div>
+        <div class="row">
+          <button class="btn small secondary" id="btn-refresh">Refresh</button>
+          <button class="btn small danger hidden" id="btn-lock">Lock</button>
+        </div>
+      </div>
+      <div id="msg"></div>
+    </div>
+
+    <div class="card hidden" id="enroll-card">
+      <div class="title" style="font-size:15px">Enroll This Device's Fingerprint (Passkey)</div>
+      <div class="subtitle">One-time link detected. Tap below to register your phone's fingerprint or laptop biometric key.</div>
+      <div class="field">
+        <label for="enroll-label">Device Name</label>
+        <input id="enroll-label" class="input" value="My Phone (Fingerprint)" />
+      </div>
+      <button class="btn primary full" id="btn-enroll-passkey">Register Passkey with Fingerprint</button>
+    </div>
+
+    <div class="card hidden" id="unlock-card">
+      <div class="title" style="font-size:15px">Unlock Vault Admin</div>
+      <div class="subtitle">Authenticate with your phone's fingerprint (Passkey) or admin token to add secrets and edit allowed hosts.</div>
+      <button class="btn primary full hidden" id="btn-passkey-login">Unlock with Fingerprint / Passkey</button>
+      <details>
+        <summary class="subtitle" style="cursor:pointer">Or unlock with Admin Token</summary>
+        <div style="margin-top:10px;display:flex;flex-direction:column;gap:8px">
+          <input id="admin-token-input" class="input mono" type="password" placeholder="Paste SECRET_VAULT_ADMIN_TOKEN\u2026" />
+          <button class="btn secondary" id="btn-token-login">Use Admin Token</button>
+        </div>
+      </details>
+    </div>
+
+    <div class="tabs">
+      <button class="tab active" data-tab="secrets">Secrets</button>
+      <button class="tab" data-tab="leases">Leases & Audit</button>
+      <button class="tab" data-tab="passkeys">Passkeys & 2FA</button>
+    </div>
+
+    <div class="card" id="tab-secrets">
+      <div class="row">
+        <div style="font-weight:700">Stored Secrets</div>
+        <button class="btn small primary hidden" id="btn-toggle-add">+ Add Secret</button>
+      </div>
+      <div class="card hidden" id="add-form" style="background:var(--card2)">
+        <div class="field">
+          <label for="s-name">Secret Name</label>
+          <input id="s-name" class="input mono" placeholder="OPENAI_API_KEY" />
+        </div>
+        <div class="field">
+          <label for="s-value">Secret Value</label>
+          <input id="s-value" class="input mono" type="password" placeholder="Paste API key\u2026" />
+        </div>
+        <div class="field">
+          <label for="s-hosts">Allowed Proxy Hosts (comma-separated)</label>
+          <input id="s-hosts" class="input mono" placeholder="api.openai.com, *.googleapis.com" />
+        </div>
+        <div class="field">
+          <label for="s-desc">Description (optional)</label>
+          <input id="s-desc" class="input" placeholder="Production key" />
+        </div>
+        <div class="field hidden" id="s-totp-wrap">
+          <label for="s-totp">2FA Code (6 digits)</label>
+          <input id="s-totp" class="input mono" inputmode="numeric" maxlength="6" placeholder="123456" />
+        </div>
+        <div class="row">
+          <button class="btn secondary" id="btn-cancel-add">Cancel</button>
+          <button class="btn primary" id="btn-save-secret">Save Secret</button>
+        </div>
+      </div>
+      <div id="secrets-list"></div>
+    </div>
+
+    <div class="card hidden" id="tab-leases">
+      <div class="row">
+        <div style="font-weight:700">Active Capability Leases</div>
+        <button class="btn small danger" id="btn-revoke-all">Revoke All</button>
+      </div>
+      <div id="leases-list"></div>
+      <div style="font-weight:700;margin-top:8px">Recent Security Audit</div>
+      <div id="audit-list"></div>
+    </div>
+
+    <div class="card hidden" id="tab-passkeys">
+      <div class="row">
+        <div style="font-weight:700">Registered Passkeys (Fingerprints)</div>
+        <button class="btn small primary hidden" id="btn-add-passkey">+ Enroll This Device</button>
+      </div>
+      <div class="subtitle">Passkeys use hardware-backed ECDSA P-256 keys (FaceID / TouchID / Android Fingerprint). Works on HTTPS (Tailscale Serve) or localhost.</div>
+      <div id="passkeys-list"></div>
+    </div>
+  </div>
+
+  <script>
+    const state = {
+      unlocked: false,
+      adminToken: sessionStorage.getItem('sv_admin_token') || '',
+      enrollToken: new URLSearchParams(location.search).get('enroll') || '',
+      health: null,
+      secrets: [],
+      leases: [],
+      audit: [],
+      passkeys: [],
+      tab: 'secrets',
+    };
+
+    const $ = (id) => document.getElementById(id);
+    function esc(s) {
+      return String(s ?? '').replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;');
+    }
+    function b64uToBuf(str) {
+      const clean = str.replace(/-/g, '+').replace(/_/g, '/');
+      const pad = clean.length % 4 === 0 ? '' : '='.repeat(4 - (clean.length % 4));
+      const bin = atob(clean + pad);
+      return Uint8Array.from(bin, (c) => c.charCodeAt(0));
+    }
+    function bufToB64u(buf) {
+      const bytes = new Uint8Array(buf);
+      let bin = '';
+      for (const b of bytes) bin += String.fromCharCode(b);
+      return btoa(bin).replace(/\\+/g, '-').replace(/\\//g, '_').replace(/=+$/g, '');
+    }
+    function notify(text, kind = 'ok') {
+      $('msg').innerHTML = text ? '<div class="banner ' + kind + '">' + esc(text) + '</div>' : '';
+    }
+    function authHeaders() {
+      const h = { 'content-type': 'application/json' };
+      if (state.adminToken) h['authorization'] = 'Bearer ' + state.adminToken;
+      return h;
+    }
+    async function api(path, opts = {}) {
+      const res = await fetch(path, {
+        ...opts,
+        credentials: 'same-origin',
+        headers: { ...authHeaders(), ...(opts.headers || {}) },
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || 'HTTP ' + res.status);
+      return data;
+    }
+
+    async function refresh() {
+      try {
+        const [health, sec, ls, aud, auth] = await Promise.all([
+          api('/health', { method: 'GET' }),
+          api('/secrets', { method: 'GET' }),
+          api('/leases', { method: 'GET' }),
+          api('/audit?limit=30', { method: 'GET' }),
+          api('/auth/status', { method: 'GET' }),
+        ]);
+        state.health = health;
+        state.secrets = sec.secrets || [];
+        state.leases = ls.leases || [];
+        state.audit = aud.audit || [];
+        state.passkeys = auth.passkeys || [];
+        state.unlocked = Boolean(auth.authenticated);
+        render();
+      } catch (err) {
+        notify(err.message, 'err');
+      }
+    }
+
+    async function enrollPasskey(label) {
+      if (!window.PublicKeyCredential) {
+        throw new Error('Passkeys require HTTPS (Tailscale Serve) or localhost in a modern browser.');
+      }
+      const opts = await api('/auth/passkey/register/options', {
+        method: 'POST',
+        body: JSON.stringify({ enrollToken: state.enrollToken || undefined }),
+      });
+      const cred = await navigator.credentials.create({
+        publicKey: {
+          challenge: b64uToBuf(opts.challenge),
+          rp: opts.rp,
+          user: {
+            id: b64uToBuf(opts.user.id),
+            name: opts.user.name,
+            displayName: opts.user.displayName,
+          },
+          pubKeyCredParams: [{ type: 'public-key', alg: -7 }],
+          authenticatorSelection: {
+            userVerification: 'required',
+            residentKey: 'preferred',
+          },
+          timeout: 60000,
+        },
+      });
+      const pubKey = cred.response.getPublicKey();
+      const authData = cred.response.getAuthenticatorData();
+      if (!pubKey || !authData) {
+        throw new Error('Browser did not return WebAuthn L2 publicKey/authenticatorData.');
+      }
+      await api('/auth/passkey/register/verify', {
+        method: 'POST',
+        body: JSON.stringify({
+          label: label || 'Phone Passkey',
+          enrollToken: state.enrollToken || undefined,
+          credentialId: cred.id,
+          clientDataJSON: bufToB64u(cred.response.clientDataJSON),
+          authenticatorData: bufToB64u(authData),
+          publicKeySpki: bufToB64u(pubKey),
+          publicKeyAlgorithm: cred.response.getPublicKeyAlgorithm ? cred.response.getPublicKeyAlgorithm() : -7,
+        }),
+      });
+      state.enrollToken = '';
+      if (location.search.includes('enroll=')) {
+        history.replaceState({}, '', location.pathname);
+      }
+      notify('Passkey registered! You can now unlock Secret Vault with your fingerprint.', 'ok');
+      await refresh();
+    }
+
+    async function passkeyLogin() {
+      if (!window.PublicKeyCredential) {
+        throw new Error('Passkeys require HTTPS (Tailscale Serve) or localhost.');
+      }
+      const opts = await api('/auth/passkey/login/options', { method: 'POST', body: '{}' });
+      const assertion = await navigator.credentials.get({
+        publicKey: {
+          challenge: b64uToBuf(opts.challenge),
+          rpId: opts.rpId,
+          allowCredentials: (opts.allowCredentials || []).map((c) => ({
+            type: 'public-key',
+            id: b64uToBuf(c.id),
+          })),
+          userVerification: 'required',
+          timeout: 60000,
+        },
+      });
+      await api('/auth/passkey/login/verify', {
+        method: 'POST',
+        body: JSON.stringify({
+          credentialId: assertion.id,
+          clientDataJSON: bufToB64u(assertion.response.clientDataJSON),
+          authenticatorData: bufToB64u(assertion.response.authenticatorData),
+          signature: bufToB64u(assertion.response.signature),
+        }),
+      });
+      notify('Unlocked with Fingerprint / Passkey (15 min session).', 'ok');
+      await refresh();
+    }
+
+    function render() {
+      const h = state.health;
+      $('status-line').textContent = h
+        ? 'Proxy: ' + h.proxyHost + ':' + h.proxyPort + ' \xB7 ' + state.secrets.length + ' secrets \xB7 ' + state.passkeys.length + ' passkey(s)' + (state.unlocked ? ' \xB7 UNLOCKED' : ' \xB7 LOCKED')
+        : 'Connecting\u2026';
+
+      $('btn-lock').classList.toggle('hidden', !state.unlocked);
+      $('enroll-card').classList.toggle('hidden', !state.enrollToken);
+      $('unlock-card').classList.toggle('hidden', state.unlocked || Boolean(state.enrollToken));
+      $('btn-passkey-login').classList.toggle('hidden', state.passkeys.length === 0);
+      $('btn-toggle-add').classList.toggle('hidden', !state.unlocked);
+      $('btn-add-passkey').classList.toggle('hidden', !state.unlocked);
+      $('s-totp-wrap').classList.toggle('hidden', !h?.totp?.enabled);
+
+      for (const name of ['secrets', 'leases', 'passkeys']) {
+        $('tab-' + name).classList.toggle('hidden', state.tab !== name);
+      }
+      document.querySelectorAll('.tab').forEach((el) => el.classList.toggle('active', el.dataset.tab === state.tab));
+
+      $('secrets-list').innerHTML = state.secrets.length === 0
+        ? '<div class="subtitle">No secrets stored in this daemon yet.</div>'
+        : state.secrets.map((s) =>
+            '<div class="item"><div><div class="mono" style="font-weight:700">' + esc(s.name) + ' <span class="badge">' + esc(s.masked) + '</span></div><div>' +
+            (s.allowedHosts?.length ? s.allowedHosts.map((x) => '<span class="badge ok mono">' + esc(x) + '</span>').join('') : '<span class="badge warn">No proxy hosts</span>') +
+            '</div></div>' +
+            (state.unlocked ? '<div class="row"><button class="btn small secondary" data-edit-hosts="' + esc(s.name) + '">Hosts</button><button class="btn small danger" data-del-secret="' + esc(s.name) + '">Delete</button></div>' : '') +
+            '</div>'
+          ).join('');
+
+      const activeLeases = state.leases.filter((l) => l.active);
+      $('leases-list').innerHTML = activeLeases.length === 0
+        ? '<div class="subtitle">No active leases.</div>'
+        : activeLeases.map((l) =>
+            '<div class="item"><div><div class="mono" style="font-weight:700">' + esc(l.secretName) + ' \xB7 ' + esc(l.leaseId) + '</div><div class="subtitle">Hosts: ' + esc((l.allowedHosts || []).join(', ')) + ' \xB7 uses: ' + esc(l.uses) + '</div></div>' +
+            '<button class="btn small danger" data-revoke="' + esc(l.leaseId) + '">Revoke</button></div>'
+          ).join('');
+
+      $('audit-list').innerHTML = state.audit.length === 0
+        ? '<div class="subtitle">No audit events yet.</div>'
+        : state.audit.slice(0, 20).map((e) =>
+            '<div class="item"><div><span class="badge ' + (e.action === 'BLOCKED_EXFIL' ? 'danger' : e.action === 'ALLOWED_SWAP' ? 'ok' : '') + '">' + esc(e.action) + '</span> <span class="mono">' + esc(e.secretName || '') + (e.targetHost ? ' \u2192 ' + esc(e.targetHost) : '') + '</span></div><div class="subtitle">' + esc(e.timestamp) + '</div></div>'
+          ).join('');
+
+      $('passkeys-list').innerHTML = state.passkeys.length === 0
+        ? '<div class="subtitle">No Passkeys enrolled yet. Run <code>sudo secret-vault-admin enroll-passkey</code> to get a 1-tap enrollment link for your phone.</div>'
+        : state.passkeys.map((p) =>
+            '<div class="item"><div><div style="font-weight:700">' + esc(p.label) + '</div><div class="subtitle mono">rpId: ' + esc(p.rpId) + ' \xB7 added: ' + esc(p.createdAt || '') + '</div></div>' +
+            (state.unlocked ? '<button class="btn small danger" data-del-pk="' + esc(p.credentialId) + '">Remove</button>' : '') +
+            '</div>'
+          ).join('');
+
+      document.querySelectorAll('[data-revoke]').forEach((b) => b.onclick = async () => {
+        try { await api('/leases/' + encodeURIComponent(b.dataset.revoke), { method: 'DELETE' }); notify('Lease revoked.'); refresh(); } catch (e) { notify(e.message, 'err'); }
+      });
+      document.querySelectorAll('[data-del-secret]').forEach((b) => b.onclick = async () => {
+        if (!confirm('Delete ' + b.dataset.delSecret + '?')) return;
+        try {
+          const totpCode = state.health?.totp?.enabled ? (prompt('Enter 6-digit 2FA code:') || '') : undefined;
+          await api('/admin/secrets/' + encodeURIComponent(b.dataset.delSecret), { method: 'DELETE', body: JSON.stringify({ totpCode }) });
+          notify('Deleted ' + b.dataset.delSecret);
+          refresh();
+        } catch (e) { notify(e.message, 'err'); }
+      });
+      document.querySelectorAll('[data-edit-hosts]').forEach((b) => b.onclick = async () => {
+        const cur = state.secrets.find((s) => s.name === b.dataset.editHosts);
+        const next = prompt('Allowed hosts for ' + b.dataset.editHosts + ' (comma-separated):', (cur?.allowedHosts || []).join(', '));
+        if (next === null) return;
+        try {
+          const totpCode = state.health?.totp?.enabled ? (prompt('Enter 6-digit 2FA code:') || '') : undefined;
+          await api('/admin/secrets/' + encodeURIComponent(b.dataset.editHosts) + '/policy', {
+            method: 'PATCH',
+            body: JSON.stringify({ allowedHosts: next, totpCode }),
+          });
+          notify('Updated hosts for ' + b.dataset.editHosts);
+          refresh();
+        } catch (e) { notify(e.message, 'err'); }
+      });
+      document.querySelectorAll('[data-del-pk]').forEach((b) => b.onclick = async () => {
+        if (!confirm('Remove this Passkey?')) return;
+        try { await api('/admin/passkeys/' + encodeURIComponent(b.dataset.delPk), { method: 'DELETE' }); notify('Passkey removed.'); refresh(); } catch (e) { notify(e.message, 'err'); }
+      });
+    }
+
+    document.querySelectorAll('.tab').forEach((el) => el.onclick = () => { state.tab = el.dataset.tab; render(); });
+    $('btn-refresh').onclick = () => refresh();
+    $('btn-lock').onclick = async () => {
+      state.adminToken = '';
+      sessionStorage.removeItem('sv_admin_token');
+      await api('/auth/logout', { method: 'POST', body: '{}' }).catch(() => {});
+      notify('Vault Admin locked.', 'info');
+      refresh();
+    };
+    $('btn-enroll-passkey').onclick = () => enrollPasskey($('enroll-label').value).catch((e) => notify(e.message, 'err'));
+    $('btn-add-passkey').onclick = () => {
+      const label = prompt('Name for this device Passkey:', 'Phone Fingerprint');
+      if (label) enrollPasskey(label).catch((e) => notify(e.message, 'err'));
+    };
+    $('btn-passkey-login').onclick = () => passkeyLogin().catch((e) => notify(e.message, 'err'));
+    $('btn-token-login').onclick = async () => {
+      state.adminToken = $('admin-token-input').value.trim();
+      $('admin-token-input').value = '';
+      sessionStorage.setItem('sv_admin_token', state.adminToken);
+      await refresh();
+      if (!state.unlocked) notify('Invalid admin token.', 'err');
+      else notify('Unlocked with admin token.', 'ok');
+    };
+    $('btn-toggle-add').onclick = () => $('add-form').classList.toggle('hidden');
+    $('btn-cancel-add').onclick = () => $('add-form').classList.add('hidden');
+    $('btn-save-secret').onclick = async () => {
+      try {
+        await api('/admin/secrets', {
+          method: 'POST',
+          body: JSON.stringify({
+            name: $('s-name').value.trim(),
+            value: $('s-value').value,
+            allowedHosts: $('s-hosts').value.trim(),
+            description: $('s-desc').value.trim(),
+            totpCode: $('s-totp').value.trim() || undefined,
+          }),
+        });
+        $('s-name').value = ''; $('s-value').value = ''; $('s-hosts').value = ''; $('s-desc').value = ''; $('s-totp').value = '';
+        $('add-form').classList.add('hidden');
+        notify('Secret saved & encrypted.', 'ok');
+        refresh();
+      } catch (e) { notify(e.message, 'err'); }
+    };
+    $('btn-revoke-all').onclick = async () => {
+      try { await api('/leases/revoke-all', { method: 'POST', body: '{}' }); notify('All active leases revoked.', 'info'); refresh(); } catch (e) { notify(e.message, 'err'); }
+    };
+
+    refresh();
+  </script>
+</body>
+</html>`;
+}
 
 // src/ca.mjs
 import crypto3 from "node:crypto";
@@ -635,6 +1141,93 @@ var SecretVaultStore = class {
       updatedAt: totp?.updatedAt || null
     };
   }
+  listPasskeys() {
+    const data = readRawVault(this.vaultPath);
+    const list = Array.isArray(data.security?.passkeys) ? data.security.passkeys : [];
+    return list.map((p) => ({
+      credentialId: p.credentialId,
+      label: p.label || "Passkey",
+      rpId: p.rpId || "",
+      signCount: Number(p.signCount || 0),
+      createdAt: p.createdAt || null,
+      lastUsedAt: p.lastUsedAt || null
+    }));
+  }
+  getPasskeyRecord(credentialId) {
+    const data = readRawVault(this.vaultPath);
+    const list = Array.isArray(data.security?.passkeys) ? data.security.passkeys : [];
+    return list.find((p) => p.credentialId === credentialId) || null;
+  }
+  addPasskey({ credentialId, label = "Phone Passkey", publicKeyPem, rpId, signCount = 0 }) {
+    const data = readRawVault(this.vaultPath);
+    const keyBuf = loadOrCreateMasterKey(this.vaultPath, { createIfMissing: true });
+    const keyId = data.keyId || computeKeyId(keyBuf);
+    const existing = Array.isArray(data.security?.passkeys) ? data.security.passkeys : [];
+    const filtered = existing.filter((p) => p.credentialId !== credentialId);
+    const now = (/* @__PURE__ */ new Date()).toISOString();
+    filtered.push({
+      credentialId,
+      label: String(label || "Phone Passkey").trim().slice(0, 64),
+      publicKeyPem,
+      rpId,
+      signCount: Number(signCount || 0),
+      createdAt: now,
+      lastUsedAt: null
+    });
+    writeRawVault(this.vaultPath, {
+      version: VAULT_VERSION,
+      cipher: VAULT_CIPHER,
+      keyId,
+      security: {
+        ...data.security || {},
+        passkeys: filtered
+      },
+      secrets: data.secrets
+    });
+    return { ok: true, credentialId, label, rpId, createdAt: now };
+  }
+  updatePasskeyUsage(credentialId, nextSignCount) {
+    const data = readRawVault(this.vaultPath);
+    const list = Array.isArray(data.security?.passkeys) ? data.security.passkeys : [];
+    let changed = false;
+    const now = (/* @__PURE__ */ new Date()).toISOString();
+    const updated = list.map((p) => {
+      if (p.credentialId !== credentialId) return p;
+      changed = true;
+      return { ...p, signCount: Number(nextSignCount || 0), lastUsedAt: now };
+    });
+    if (changed) {
+      writeRawVault(this.vaultPath, {
+        version: data.version || VAULT_VERSION,
+        cipher: data.cipher || VAULT_CIPHER,
+        keyId: data.keyId || null,
+        security: {
+          ...data.security || {},
+          passkeys: updated
+        },
+        secrets: data.secrets
+      });
+    }
+  }
+  removePasskey(credentialId) {
+    const data = readRawVault(this.vaultPath);
+    const list = Array.isArray(data.security?.passkeys) ? data.security.passkeys : [];
+    const next = list.filter((p) => p.credentialId !== credentialId);
+    const deleted = next.length !== list.length;
+    if (deleted) {
+      writeRawVault(this.vaultPath, {
+        version: data.version || VAULT_VERSION,
+        cipher: data.cipher || VAULT_CIPHER,
+        keyId: data.keyId || null,
+        security: {
+          ...data.security || {},
+          passkeys: next
+        },
+        secrets: data.secrets
+      });
+    }
+    return { ok: true, credentialId, deleted };
+  }
   createTotpSetup(account = "VaultAdmin") {
     const secretBase32 = generateTotpSecret();
     const otpauthUri = buildOtpAuthUri({ secret: secretBase32, account });
@@ -1041,6 +1634,159 @@ var LocalCertificateAuthority = class {
   }
 };
 
+// src/webauthn.mjs
+import crypto4 from "node:crypto";
+function base64UrlEncode(buf) {
+  return Buffer.from(buf).toString("base64").replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+}
+function base64UrlDecode(str) {
+  const clean = String(str ?? "").replace(/-/g, "+").replace(/_/g, "/");
+  const pad = clean.length % 4 === 0 ? "" : "=".repeat(4 - clean.length % 4);
+  return Buffer.from(clean + pad, "base64");
+}
+function generateChallenge(byteLength = 32) {
+  return base64UrlEncode(crypto4.randomBytes(byteLength));
+}
+function sha256(buf) {
+  return crypto4.createHash("sha256").update(buf).digest();
+}
+function parseAuthenticatorData(authDataBuf) {
+  if (!Buffer.isBuffer(authDataBuf) || authDataBuf.length < 37) {
+    throw new Error("Invalid WebAuthn authenticatorData (too short).");
+  }
+  const rpIdHash = authDataBuf.subarray(0, 32);
+  const flags = authDataBuf[32];
+  const signCount = authDataBuf.readUInt32BE(33);
+  return {
+    rpIdHash,
+    flags,
+    userPresent: Boolean(flags & 1),
+    userVerified: Boolean(flags & 4),
+    attestedCredentialData: Boolean(flags & 64),
+    signCount
+  };
+}
+function verifyPasskeyRegistration({
+  credentialId,
+  clientDataJSON,
+  authenticatorData,
+  publicKeySpki,
+  publicKeyAlgorithm = -7,
+  expectedChallenge,
+  expectedOrigin,
+  expectedRpId,
+  requireUserVerification = true
+}) {
+  if (!credentialId || !clientDataJSON || !authenticatorData || !publicKeySpki) {
+    throw new Error("Incomplete WebAuthn registration payload.");
+  }
+  if (Number(publicKeyAlgorithm) !== -7) {
+    throw new Error(`Unsupported Passkey algorithm (${publicKeyAlgorithm}). Only ES256 (-7) is supported.`);
+  }
+  const clientDataRaw = base64UrlDecode(clientDataJSON);
+  let clientData;
+  try {
+    clientData = JSON.parse(clientDataRaw.toString("utf8"));
+  } catch {
+    throw new Error("Malformed WebAuthn clientDataJSON.");
+  }
+  if (clientData.type !== "webauthn.create") {
+    throw new Error(`Unexpected WebAuthn type "${clientData.type}".`);
+  }
+  if (clientData.challenge !== expectedChallenge) {
+    throw new Error("WebAuthn registration challenge mismatch.");
+  }
+  if (clientData.origin !== expectedOrigin) {
+    throw new Error(`WebAuthn origin mismatch (expected ${expectedOrigin}, got ${clientData.origin}).`);
+  }
+  const authDataBuf = base64UrlDecode(authenticatorData);
+  const parsed = parseAuthenticatorData(authDataBuf);
+  const expectedRpHash = sha256(Buffer.from(expectedRpId, "utf8"));
+  if (!crypto4.timingSafeEqual(parsed.rpIdHash, expectedRpHash)) {
+    throw new Error(`WebAuthn rpIdHash mismatch for rpId "${expectedRpId}".`);
+  }
+  if (!parsed.userPresent) {
+    throw new Error("WebAuthn user presence (UP) flag was not set.");
+  }
+  if (requireUserVerification && !parsed.userVerified) {
+    throw new Error("WebAuthn user verification (biometric/PIN UV flag) is required.");
+  }
+  const spkiBuf = base64UrlDecode(publicKeySpki);
+  const keyObj = crypto4.createPublicKey({ key: spkiBuf, format: "der", type: "spki" });
+  if (keyObj.asymmetricKeyType !== "ec") {
+    throw new Error(`Expected EC public key for ES256, got ${keyObj.asymmetricKeyType}.`);
+  }
+  const publicKeyPem = keyObj.export({ format: "pem", type: "spki" }).toString();
+  return {
+    credentialId: String(credentialId),
+    publicKeyPem,
+    rpId: expectedRpId,
+    signCount: parsed.signCount
+  };
+}
+function verifyPasskeyAuthentication({
+  credentialId,
+  clientDataJSON,
+  authenticatorData,
+  signature,
+  storedPasskey,
+  expectedChallenge,
+  expectedOrigin,
+  expectedRpId,
+  requireUserVerification = true
+}) {
+  if (!credentialId || !clientDataJSON || !authenticatorData || !signature) {
+    throw new Error("Incomplete WebAuthn authentication payload.");
+  }
+  if (!storedPasskey || storedPasskey.credentialId !== credentialId) {
+    throw new Error("Unknown Passkey credential ID.");
+  }
+  const clientDataRaw = base64UrlDecode(clientDataJSON);
+  let clientData;
+  try {
+    clientData = JSON.parse(clientDataRaw.toString("utf8"));
+  } catch {
+    throw new Error("Malformed WebAuthn clientDataJSON.");
+  }
+  if (clientData.type !== "webauthn.get") {
+    throw new Error(`Unexpected WebAuthn type "${clientData.type}".`);
+  }
+  if (clientData.challenge !== expectedChallenge) {
+    throw new Error("WebAuthn authentication challenge mismatch.");
+  }
+  if (clientData.origin !== expectedOrigin) {
+    throw new Error(`WebAuthn origin mismatch (expected ${expectedOrigin}, got ${clientData.origin}).`);
+  }
+  const authDataBuf = base64UrlDecode(authenticatorData);
+  const parsed = parseAuthenticatorData(authDataBuf);
+  const expectedRpHash = sha256(Buffer.from(expectedRpId, "utf8"));
+  if (!crypto4.timingSafeEqual(parsed.rpIdHash, expectedRpHash)) {
+    throw new Error(`WebAuthn rpIdHash mismatch for rpId "${expectedRpId}".`);
+  }
+  if (!parsed.userPresent) {
+    throw new Error("WebAuthn user presence (UP) flag was not set.");
+  }
+  if (requireUserVerification && !parsed.userVerified) {
+    throw new Error("WebAuthn biometric/PIN verification (UV flag) is required.");
+  }
+  const prevCount = Number(storedPasskey.signCount || 0);
+  if ((prevCount > 0 || parsed.signCount > 0) && parsed.signCount <= prevCount) {
+    throw new Error("WebAuthn signature counter regression detected (possible cloned authenticator).");
+  }
+  const clientDataHash = sha256(clientDataRaw);
+  const signedData = Buffer.concat([authDataBuf, clientDataHash]);
+  const sigBuf = base64UrlDecode(signature);
+  const ok = crypto4.verify("sha256", signedData, storedPasskey.publicKeyPem, sigBuf);
+  if (!ok) {
+    throw new Error("WebAuthn Passkey cryptographic signature verification failed.");
+  }
+  return {
+    verified: true,
+    credentialId,
+    nextSignCount: parsed.signCount
+  };
+}
+
 // src/proxy-daemon.mjs
 var PLACEHOLDER_PREFIX = "sv_tok_";
 var PLACEHOLDER_RE = /sv_tok_[a-f0-9]{24}/g;
@@ -1148,13 +1894,16 @@ var SecretVaultProxyDaemon = class {
     this._leaseIdByPlaceholder = /* @__PURE__ */ new Map();
     this._secretByLeaseId = /* @__PURE__ */ new Map();
     this._auditLog = [];
+    this._passkeyChallenges = /* @__PURE__ */ new Map();
+    this._enrollTokens = /* @__PURE__ */ new Map();
+    this._adminSessions = /* @__PURE__ */ new Map();
     this._proxyServer = null;
     this._mitmHttpServer = null;
     this._controlServer = null;
   }
   _recordAudit(event) {
     const entry = {
-      id: crypto4.randomBytes(6).toString("hex"),
+      id: crypto5.randomBytes(6).toString("hex"),
       timestamp: (/* @__PURE__ */ new Date()).toISOString(),
       ...event
     };
@@ -1208,8 +1957,8 @@ var SecretVaultProxyDaemon = class {
           `Secret ${name} has no allowed_hosts configured. Set allowed hosts in Secret Vault UI before issuing a proxy lease.`
         );
       }
-      const leaseId = `lease_${crypto4.randomBytes(6).toString("hex")}`;
-      const placeholder = `${PLACEHOLDER_PREFIX}${crypto4.randomBytes(12).toString("hex")}`;
+      const leaseId = `lease_${crypto5.randomBytes(6).toString("hex")}`;
+      const placeholder = `${PLACEHOLDER_PREFIX}${crypto5.randomBytes(12).toString("hex")}`;
       const now = Date.now();
       const expiresAt = now + ttl * 1e3;
       const lease = {
@@ -1609,19 +2358,91 @@ CA signing error: ${err.message}`);
       this._mitmHttpServer.emit("connection", tlsSocket);
     });
   }
+  _parseCookie(req, cookieName) {
+    const raw = String(req.headers.cookie || "");
+    for (const part of raw.split(";")) {
+      const eq = part.indexOf("=");
+      if (eq === -1) continue;
+      if (part.slice(0, eq).trim() === cookieName) {
+        return decodeURIComponent(part.slice(eq + 1).trim());
+      }
+    }
+    return "";
+  }
+  _resolveRequestOrigin(req) {
+    const originHeader = String(req.headers.origin || "").trim();
+    const hostHeader = String(req.headers["x-forwarded-host"] || req.headers.host || "127.0.0.1").trim();
+    const protoHeader = String(req.headers["x-forwarded-proto"] || "http").trim().split(",")[0].trim();
+    const origin = originHeader || `${protoHeader}://${hostHeader}`;
+    let parsed;
+    try {
+      parsed = new URL(origin);
+    } catch {
+      throw new Error(`Invalid request Origin "${origin}".`);
+    }
+    const hostOnly = hostHeader.split(",")[0].trim().replace(/^\[|\]$/g, "").split(":")[0].toLowerCase();
+    const originHost = parsed.hostname.toLowerCase();
+    if (originHeader && hostOnly && originHost !== hostOnly) {
+      throw new Error(`Origin hostname "${originHost}" does not match Host header "${hostOnly}".`);
+    }
+    if (parsed.protocol !== "https:" && originHost !== "localhost" && originHost !== "127.0.0.1") {
+      throw new Error("Passkeys require HTTPS (e.g. Tailscale Serve) or localhost.");
+    }
+    return { origin: parsed.origin, rpId: originHost };
+  }
+  _consumeEnrollToken(token, { consume = false } = {}) {
+    if (!token) return false;
+    const entry = this._enrollTokens.get(token);
+    if (!entry || entry.expiresAt <= Date.now()) {
+      this._enrollTokens.delete(token);
+      return false;
+    }
+    if (consume) {
+      this._enrollTokens.delete(token);
+    }
+    return true;
+  }
+  _createAdminSession({ method, credentialId = null, ttlMs = 15 * 60 * 1e3 }) {
+    const token = crypto5.randomBytes(32).toString("hex");
+    const expiresAt = Date.now() + ttlMs;
+    this._adminSessions.set(token, { expiresAt, method, credentialId });
+    return { token, expiresAt };
+  }
   _checkAdminAuth(req) {
-    if (!this.adminToken) return true;
-    const auth = String(req.headers.authorization || "");
-    const expected = `Bearer ${this.adminToken}`;
-    const a = Buffer.from(auth, "utf8");
-    const b = Buffer.from(expected, "utf8");
-    return a.length === b.length && crypto4.timingSafeEqual(a, b);
+    const cookieToken = this._parseCookie(req, "sv_admin_session");
+    const authHeader = String(req.headers.authorization || "");
+    const bearer = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
+    for (const candidate of [cookieToken, bearer]) {
+      if (!candidate) continue;
+      const sess = this._adminSessions.get(candidate);
+      if (sess) {
+        if (sess.expiresAt > Date.now()) return true;
+        this._adminSessions.delete(candidate);
+      }
+    }
+    if (!this.adminToken) {
+      return this.store.listPasskeys().length === 0;
+    }
+    if (!bearer) return false;
+    const a = Buffer.from(bearer, "utf8");
+    const b = Buffer.from(this.adminToken, "utf8");
+    return a.length === b.length && crypto5.timingSafeEqual(a, b);
   }
   async _handleControlRequest(req, res) {
     const url = new URL(req.url || "/", "http://127.0.0.1");
     const method = (req.method || "GET").toUpperCase();
     const pathname = url.pathname;
     try {
+      if (method === "GET" && (pathname === "/" || pathname === "/admin")) {
+        const html = renderAdminConsoleHtml();
+        res.writeHead(200, {
+          "content-type": "text/html; charset=utf-8",
+          "content-length": Buffer.byteLength(html),
+          "cache-control": "no-store"
+        });
+        res.end(html);
+        return;
+      }
       if (method === "GET" && pathname === "/health") {
         const proxyAddr = this._proxyServer?.address();
         sendJson(res, 200, {
@@ -1630,8 +2451,172 @@ CA signing error: ${err.message}`);
           proxyPort: typeof proxyAddr === "object" && proxyAddr ? proxyAddr.port : null,
           caCertPath: this.ca.caCertPath,
           totp: this.store.getTotpStatus(),
+          passkeysCount: this.store.listPasskeys().length,
           activeLeaseCount: this.listLeases().filter((l) => l.active).length
         });
+        return;
+      }
+      if (method === "GET" && pathname === "/auth/status") {
+        sendJson(res, 200, {
+          ok: true,
+          authenticated: this._checkAdminAuth(req),
+          passkeys: this.store.listPasskeys(),
+          totp: this.store.getTotpStatus()
+        });
+        return;
+      }
+      if (method === "POST" && pathname === "/auth/logout") {
+        const cookieToken = this._parseCookie(req, "sv_admin_session");
+        if (cookieToken) this._adminSessions.delete(cookieToken);
+        res.writeHead(200, {
+          "content-type": "application/json; charset=utf-8",
+          "set-cookie": "sv_admin_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0",
+          "cache-control": "no-store"
+        });
+        res.end(JSON.stringify({ ok: true }));
+        return;
+      }
+      if (method === "POST" && pathname === "/auth/passkey/register/options") {
+        const body = await readJsonBody(req);
+        const authorized = this._checkAdminAuth(req) || this._consumeEnrollToken(body.enrollToken, { consume: false });
+        if (!authorized) {
+          sendJson(res, 401, { error: "Unauthorized: valid admin session or single-use enroll token required." });
+          return;
+        }
+        const { origin, rpId } = this._resolveRequestOrigin(req);
+        const challenge = generateChallenge();
+        this._passkeyChallenges.set(challenge, {
+          kind: "register",
+          origin,
+          rpId,
+          expiresAt: Date.now() + 12e4
+        });
+        sendJson(res, 200, {
+          challenge,
+          rp: { name: "Antigravity Secret Vault", id: rpId },
+          user: {
+            id: base64UrlEncode(Buffer.from("secret-vault-admin", "utf8")),
+            name: "vault-admin",
+            displayName: "Secret Vault Admin"
+          }
+        });
+        return;
+      }
+      if (method === "POST" && pathname === "/auth/passkey/register/verify") {
+        const body = await readJsonBody(req);
+        const hasEnroll = this._consumeEnrollToken(body.enrollToken, { consume: false });
+        const authorized = this._checkAdminAuth(req) || hasEnroll;
+        if (!authorized) {
+          sendJson(res, 401, { error: "Unauthorized: valid admin session or single-use enroll token required." });
+          return;
+        }
+        const clientData = JSON.parse(
+          Buffer.from(
+            String(body.clientDataJSON || "").replace(/-/g, "+").replace(/_/g, "/"),
+            "base64"
+          ).toString("utf8")
+        );
+        const challengeEntry = this._passkeyChallenges.get(clientData.challenge);
+        this._passkeyChallenges.delete(clientData.challenge);
+        if (!challengeEntry || challengeEntry.kind !== "register" || challengeEntry.expiresAt <= Date.now()) {
+          sendJson(res, 400, { error: "Passkey registration challenge expired or invalid." });
+          return;
+        }
+        const verified = verifyPasskeyRegistration({
+          credentialId: body.credentialId,
+          clientDataJSON: body.clientDataJSON,
+          authenticatorData: body.authenticatorData,
+          publicKeySpki: body.publicKeySpki,
+          publicKeyAlgorithm: body.publicKeyAlgorithm ?? -7,
+          expectedChallenge: clientData.challenge,
+          expectedOrigin: challengeEntry.origin,
+          expectedRpId: challengeEntry.rpId
+        });
+        if (hasEnroll) {
+          this._consumeEnrollToken(body.enrollToken, { consume: true });
+        }
+        const saved = this.store.addPasskey({
+          ...verified,
+          label: body.label || "Phone Passkey"
+        });
+        const session = this._createAdminSession({ method: "passkey", credentialId: verified.credentialId });
+        const secureAttr = challengeEntry.origin.startsWith("https:") ? "; Secure" : "";
+        const payload = JSON.stringify({ ok: true, passkey: saved, expiresAt: new Date(session.expiresAt).toISOString() });
+        res.writeHead(200, {
+          "content-type": "application/json; charset=utf-8",
+          "content-length": Buffer.byteLength(payload),
+          "set-cookie": `sv_admin_session=${session.token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=900${secureAttr}`,
+          "cache-control": "no-store"
+        });
+        res.end(payload);
+        return;
+      }
+      if (method === "POST" && pathname === "/auth/passkey/login/options") {
+        const { origin, rpId } = this._resolveRequestOrigin(req);
+        const passkeys = this.store.listPasskeys().filter((p) => !p.rpId || p.rpId === rpId);
+        if (passkeys.length === 0) {
+          sendJson(res, 400, { error: `No Passkeys registered for host "${rpId}".` });
+          return;
+        }
+        const challenge = generateChallenge();
+        this._passkeyChallenges.set(challenge, {
+          kind: "login",
+          origin,
+          rpId,
+          expiresAt: Date.now() + 12e4
+        });
+        sendJson(res, 200, {
+          challenge,
+          rpId,
+          allowCredentials: passkeys.map((p) => ({ id: p.credentialId, type: "public-key" }))
+        });
+        return;
+      }
+      if (method === "POST" && pathname === "/auth/passkey/login/verify") {
+        const body = await readJsonBody(req);
+        const clientData = JSON.parse(
+          Buffer.from(
+            String(body.clientDataJSON || "").replace(/-/g, "+").replace(/_/g, "/"),
+            "base64"
+          ).toString("utf8")
+        );
+        const challengeEntry = this._passkeyChallenges.get(clientData.challenge);
+        this._passkeyChallenges.delete(clientData.challenge);
+        if (!challengeEntry || challengeEntry.kind !== "login" || challengeEntry.expiresAt <= Date.now()) {
+          sendJson(res, 400, { error: "Passkey login challenge expired or invalid." });
+          return;
+        }
+        const stored = this.store.getPasskeyRecord(body.credentialId);
+        if (!stored) {
+          sendJson(res, 401, { error: "Unrecognized Passkey credential." });
+          return;
+        }
+        const check = verifyPasskeyAuthentication({
+          credentialId: body.credentialId,
+          clientDataJSON: body.clientDataJSON,
+          authenticatorData: body.authenticatorData,
+          signature: body.signature,
+          storedPasskey: stored,
+          expectedChallenge: clientData.challenge,
+          expectedOrigin: challengeEntry.origin,
+          expectedRpId: challengeEntry.rpId
+        });
+        this.store.updatePasskeyUsage(check.credentialId, check.nextSignCount);
+        const session = this._createAdminSession({ method: "passkey", credentialId: check.credentialId });
+        const secureAttr = challengeEntry.origin.startsWith("https:") ? "; Secure" : "";
+        const payload = JSON.stringify({
+          ok: true,
+          authenticated: true,
+          credentialId: check.credentialId,
+          expiresAt: new Date(session.expiresAt).toISOString()
+        });
+        res.writeHead(200, {
+          "content-type": "application/json; charset=utf-8",
+          "content-length": Buffer.byteLength(payload),
+          "set-cookie": `sv_admin_session=${session.token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=900${secureAttr}`,
+          "cache-control": "no-store"
+        });
+        res.end(payload);
         return;
       }
       if (method === "GET" && pathname === "/ca.crt") {
@@ -1732,6 +2717,19 @@ CA signing error: ${err.message}`);
         if (method === "POST" && pathname === "/admin/totp/disable") {
           const disabled = this.store.disableTotp(body.code);
           sendJson(res, 200, disabled);
+          return;
+        }
+        if (method === "POST" && pathname === "/admin/passkeys/enroll-token") {
+          const enrollToken = `enroll_${crypto5.randomBytes(18).toString("hex")}`;
+          const expiresAt = Date.now() + 5 * 60 * 1e3;
+          this._enrollTokens.set(enrollToken, { expiresAt });
+          sendJson(res, 200, { ok: true, enrollToken, expiresAt: new Date(expiresAt).toISOString() });
+          return;
+        }
+        if (method === "DELETE" && pathname.startsWith("/admin/passkeys/")) {
+          const credId = decodeURIComponent(pathname.slice("/admin/passkeys/".length));
+          const removed = this.store.removePasskey(credId);
+          sendJson(res, 200, { ok: true, removed, passkeys: this.store.listPasskeys() });
           return;
         }
       }

@@ -46,9 +46,13 @@ if ! id -u "${VAULT_USER}" >/dev/null 2>&1; then
   useradd --system --no-create-home --shell /usr/sbin/nologin "${VAULT_USER}"
 fi
 
-echo "[2/5] Installing read-only daemon bundle into ${INSTALL_DIR}..."
+echo "[2/5] Installing read-only daemon & admin CLI bundles into ${INSTALL_DIR}..."
 install -d -m 0755 "${INSTALL_DIR}"
 install -m 0755 "${DAEMON_SRC}" "${INSTALL_DIR}/secret-vault-daemon.mjs"
+if [[ -f "${ROOT}/scripts/secret-vault-admin.mjs" ]]; then
+  install -m 0755 "${ROOT}/scripts/secret-vault-admin.mjs" "${INSTALL_DIR}/secret-vault-admin.mjs"
+  ln -sf "${INSTALL_DIR}/secret-vault-admin.mjs" /usr/local/bin/secret-vault-admin
+fi
 
 echo "[3/5] Creating isolated vault directory ${DATA_DIR} (0700 ${VAULT_USER})..."
 install -d -o "${VAULT_USER}" -g "${VAULT_USER}" -m 0700 "${DATA_DIR}"

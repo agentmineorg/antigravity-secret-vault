@@ -26,8 +26,9 @@ cp -R \
 
 cp "${ROOT}/scripts/secret-vault-run.mjs" "${STAGE}/secret-vault/scripts/secret-vault-run.mjs"
 cp "${ROOT}/scripts/secret-vault-daemon.mjs" "${STAGE}/secret-vault/scripts/secret-vault-daemon.mjs"
+cp "${ROOT}/scripts/secret-vault-admin.mjs" "${STAGE}/secret-vault/scripts/secret-vault-admin.mjs"
 cp "${ROOT}/scripts/install-hardened-daemon.sh" "${STAGE}/secret-vault/scripts/install-hardened-daemon.sh"
-chmod 755 "${STAGE}/secret-vault/scripts/secret-vault-run.mjs" "${STAGE}/secret-vault/scripts/secret-vault-daemon.mjs" "${STAGE}/secret-vault/scripts/install-hardened-daemon.sh"
+chmod 755 "${STAGE}/secret-vault/scripts/secret-vault-run.mjs" "${STAGE}/secret-vault/scripts/secret-vault-daemon.mjs" "${STAGE}/secret-vault/scripts/secret-vault-admin.mjs" "${STAGE}/secret-vault/scripts/install-hardened-daemon.sh"
 
 tar -czf "${ARCHIVE}" -C "${STAGE}" secret-vault
 echo "Created shareable plugin archive: ${ARCHIVE} ($(du -h "${ARCHIVE}" | cut -f1))"

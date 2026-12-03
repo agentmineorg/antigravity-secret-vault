@@ -18,6 +18,7 @@ import http from 'node:http';
 import https from 'node:https';
 import path from 'node:path';
 import tls from 'node:tls';
+import { renderAdminConsoleHtml } from './admin-ui.mjs';
 import { LocalCertificateAuthority } from './ca.mjs';
 import { isHostAllowed, narrowAllowedHosts, normalizeTargetHost } from './host-policy.mjs';
 import {
@@ -26,6 +27,12 @@ import {
   normalizeSecretName,
   validateSecretName,
 } from './vault-store.mjs';
+import {
+  base64UrlEncode,
+  generateChallenge,
+  verifyPasskeyAuthentication,
+  verifyPasskeyRegistration,
+} from './webauthn.mjs';
 
 export const PLACEHOLDER_PREFIX = 'sv_tok_';
 const PLACEHOLDER_RE = /sv_tok_[a-f0-9]{24}/g;
@@ -143,6 +150,11 @@ export class SecretVaultProxyDaemon {
     this._leaseIdByPlaceholder = new Map();
     this._secretByLeaseId = new Map();
     this._auditLog = [];
+
+    // Passkey / WebAuthn session & single-use challenge state
+    this._passkeyChallenges = new Map(); // challenge -> { kind, origin, rpId, expiresAt }
+    this._enrollTokens = new Map(); // token -> { expiresAt }
+    this._adminSessions = new Map(); // sessionToken -> { expiresAt, method, credentialId }
 
     this._proxyServer = null;
     this._mitmHttpServer = null;
@@ -660,12 +672,84 @@ export class SecretVaultProxyDaemon {
     });
   }
 
+  _parseCookie(req, cookieName) {
+    const raw = String(req.headers.cookie || '');
+    for (const part of raw.split(';')) {
+      const eq = part.indexOf('=');
+      if (eq === -1) continue;
+      if (part.slice(0, eq).trim() === cookieName) {
+        return decodeURIComponent(part.slice(eq + 1).trim());
+      }
+    }
+    return '';
+  }
+
+  _resolveRequestOrigin(req) {
+    const originHeader = String(req.headers.origin || '').trim();
+    const hostHeader = String(req.headers['x-forwarded-host'] || req.headers.host || '127.0.0.1').trim();
+    const protoHeader = String(req.headers['x-forwarded-proto'] || 'http').trim().split(',')[0].trim();
+
+    const origin = originHeader || `${protoHeader}://${hostHeader}`;
+    let parsed;
+    try {
+      parsed = new URL(origin);
+    } catch {
+      throw new Error(`Invalid request Origin "${origin}".`);
+    }
+    const hostOnly = hostHeader.split(',')[0].trim().replace(/^\[|\]$/g, '').split(':')[0].toLowerCase();
+    const originHost = parsed.hostname.toLowerCase();
+    if (originHeader && hostOnly && originHost !== hostOnly) {
+      throw new Error(`Origin hostname "${originHost}" does not match Host header "${hostOnly}".`);
+    }
+    if (parsed.protocol !== 'https:' && originHost !== 'localhost' && originHost !== '127.0.0.1') {
+      throw new Error('Passkeys require HTTPS (e.g. Tailscale Serve) or localhost.');
+    }
+    return { origin: parsed.origin, rpId: originHost };
+  }
+
+  _consumeEnrollToken(token, { consume = false } = {}) {
+    if (!token) return false;
+    const entry = this._enrollTokens.get(token);
+    if (!entry || entry.expiresAt <= Date.now()) {
+      this._enrollTokens.delete(token);
+      return false;
+    }
+    if (consume) {
+      this._enrollTokens.delete(token);
+    }
+    return true;
+  }
+
+  _createAdminSession({ method, credentialId = null, ttlMs = 15 * 60 * 1000 }) {
+    const token = crypto.randomBytes(32).toString('hex');
+    const expiresAt = Date.now() + ttlMs;
+    this._adminSessions.set(token, { expiresAt, method, credentialId });
+    return { token, expiresAt };
+  }
+
   _checkAdminAuth(req) {
-    if (!this.adminToken) return true;
-    const auth = String(req.headers.authorization || '');
-    const expected = `Bearer ${this.adminToken}`;
-    const a = Buffer.from(auth, 'utf8');
-    const b = Buffer.from(expected, 'utf8');
+    // 1. Check active Passkey session cookie or bearer token
+    const cookieToken = this._parseCookie(req, 'sv_admin_session');
+    const authHeader = String(req.headers.authorization || '');
+    const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+
+    for (const candidate of [cookieToken, bearer]) {
+      if (!candidate) continue;
+      const sess = this._adminSessions.get(candidate);
+      if (sess) {
+        if (sess.expiresAt > Date.now()) return true;
+        this._adminSessions.delete(candidate);
+      }
+    }
+
+    // 2. Check static adminToken (for sudo secret-vault-admin CLI)
+    if (!this.adminToken) {
+      // If no static adminToken is configured, require a Passkey session once passkeys exist
+      return this.store.listPasskeys().length === 0;
+    }
+    if (!bearer) return false;
+    const a = Buffer.from(bearer, 'utf8');
+    const b = Buffer.from(this.adminToken, 'utf8');
     return a.length === b.length && crypto.timingSafeEqual(a, b);
   }
 
@@ -675,6 +759,17 @@ export class SecretVaultProxyDaemon {
     const pathname = url.pathname;
 
     try {
+      if (method === 'GET' && (pathname === '/' || pathname === '/admin')) {
+        const html = renderAdminConsoleHtml();
+        res.writeHead(200, {
+          'content-type': 'text/html; charset=utf-8',
+          'content-length': Buffer.byteLength(html),
+          'cache-control': 'no-store',
+        });
+        res.end(html);
+        return;
+      }
+
       if (method === 'GET' && pathname === '/health') {
         const proxyAddr = this._proxyServer?.address();
         sendJson(res, 200, {
@@ -683,8 +778,181 @@ export class SecretVaultProxyDaemon {
           proxyPort: typeof proxyAddr === 'object' && proxyAddr ? proxyAddr.port : null,
           caCertPath: this.ca.caCertPath,
           totp: this.store.getTotpStatus(),
+          passkeysCount: this.store.listPasskeys().length,
           activeLeaseCount: this.listLeases().filter((l) => l.active).length,
         });
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/auth/status') {
+        sendJson(res, 200, {
+          ok: true,
+          authenticated: this._checkAdminAuth(req),
+          passkeys: this.store.listPasskeys(),
+          totp: this.store.getTotpStatus(),
+        });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/auth/logout') {
+        const cookieToken = this._parseCookie(req, 'sv_admin_session');
+        if (cookieToken) this._adminSessions.delete(cookieToken);
+        res.writeHead(200, {
+          'content-type': 'application/json; charset=utf-8',
+          'set-cookie': 'sv_admin_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0',
+          'cache-control': 'no-store',
+        });
+        res.end(JSON.stringify({ ok: true }));
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/auth/passkey/register/options') {
+        const body = await readJsonBody(req);
+        const authorized = this._checkAdminAuth(req) || this._consumeEnrollToken(body.enrollToken, { consume: false });
+        if (!authorized) {
+          sendJson(res, 401, { error: 'Unauthorized: valid admin session or single-use enroll token required.' });
+          return;
+        }
+        const { origin, rpId } = this._resolveRequestOrigin(req);
+        const challenge = generateChallenge();
+        this._passkeyChallenges.set(challenge, {
+          kind: 'register',
+          origin,
+          rpId,
+          expiresAt: Date.now() + 120_000,
+        });
+        sendJson(res, 200, {
+          challenge,
+          rp: { name: 'Antigravity Secret Vault', id: rpId },
+          user: {
+            id: base64UrlEncode(Buffer.from('secret-vault-admin', 'utf8')),
+            name: 'vault-admin',
+            displayName: 'Secret Vault Admin',
+          },
+        });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/auth/passkey/register/verify') {
+        const body = await readJsonBody(req);
+        const hasEnroll = this._consumeEnrollToken(body.enrollToken, { consume: false });
+        const authorized = this._checkAdminAuth(req) || hasEnroll;
+        if (!authorized) {
+          sendJson(res, 401, { error: 'Unauthorized: valid admin session or single-use enroll token required.' });
+          return;
+        }
+        const clientData = JSON.parse(
+          Buffer.from(
+            String(body.clientDataJSON || '').replace(/-/g, '+').replace(/_/g, '/'),
+            'base64'
+          ).toString('utf8')
+        );
+        const challengeEntry = this._passkeyChallenges.get(clientData.challenge);
+        this._passkeyChallenges.delete(clientData.challenge);
+        if (!challengeEntry || challengeEntry.kind !== 'register' || challengeEntry.expiresAt <= Date.now()) {
+          sendJson(res, 400, { error: 'Passkey registration challenge expired or invalid.' });
+          return;
+        }
+
+        const verified = verifyPasskeyRegistration({
+          credentialId: body.credentialId,
+          clientDataJSON: body.clientDataJSON,
+          authenticatorData: body.authenticatorData,
+          publicKeySpki: body.publicKeySpki,
+          publicKeyAlgorithm: body.publicKeyAlgorithm ?? -7,
+          expectedChallenge: clientData.challenge,
+          expectedOrigin: challengeEntry.origin,
+          expectedRpId: challengeEntry.rpId,
+        });
+
+        if (hasEnroll) {
+          this._consumeEnrollToken(body.enrollToken, { consume: true });
+        }
+
+        const saved = this.store.addPasskey({
+          ...verified,
+          label: body.label || 'Phone Passkey',
+        });
+        const session = this._createAdminSession({ method: 'passkey', credentialId: verified.credentialId });
+        const secureAttr = challengeEntry.origin.startsWith('https:') ? '; Secure' : '';
+        const payload = JSON.stringify({ ok: true, passkey: saved, expiresAt: new Date(session.expiresAt).toISOString() });
+        res.writeHead(200, {
+          'content-type': 'application/json; charset=utf-8',
+          'content-length': Buffer.byteLength(payload),
+          'set-cookie': `sv_admin_session=${session.token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=900${secureAttr}`,
+          'cache-control': 'no-store',
+        });
+        res.end(payload);
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/auth/passkey/login/options') {
+        const { origin, rpId } = this._resolveRequestOrigin(req);
+        const passkeys = this.store.listPasskeys().filter((p) => !p.rpId || p.rpId === rpId);
+        if (passkeys.length === 0) {
+          sendJson(res, 400, { error: `No Passkeys registered for host "${rpId}".` });
+          return;
+        }
+        const challenge = generateChallenge();
+        this._passkeyChallenges.set(challenge, {
+          kind: 'login',
+          origin,
+          rpId,
+          expiresAt: Date.now() + 120_000,
+        });
+        sendJson(res, 200, {
+          challenge,
+          rpId,
+          allowCredentials: passkeys.map((p) => ({ id: p.credentialId, type: 'public-key' })),
+        });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/auth/passkey/login/verify') {
+        const body = await readJsonBody(req);
+        const clientData = JSON.parse(
+          Buffer.from(
+            String(body.clientDataJSON || '').replace(/-/g, '+').replace(/_/g, '/'),
+            'base64'
+          ).toString('utf8')
+        );
+        const challengeEntry = this._passkeyChallenges.get(clientData.challenge);
+        this._passkeyChallenges.delete(clientData.challenge);
+        if (!challengeEntry || challengeEntry.kind !== 'login' || challengeEntry.expiresAt <= Date.now()) {
+          sendJson(res, 400, { error: 'Passkey login challenge expired or invalid.' });
+          return;
+        }
+        const stored = this.store.getPasskeyRecord(body.credentialId);
+        if (!stored) {
+          sendJson(res, 401, { error: 'Unrecognized Passkey credential.' });
+          return;
+        }
+        const check = verifyPasskeyAuthentication({
+          credentialId: body.credentialId,
+          clientDataJSON: body.clientDataJSON,
+          authenticatorData: body.authenticatorData,
+          signature: body.signature,
+          storedPasskey: stored,
+          expectedChallenge: clientData.challenge,
+          expectedOrigin: challengeEntry.origin,
+          expectedRpId: challengeEntry.rpId,
+        });
+        this.store.updatePasskeyUsage(check.credentialId, check.nextSignCount);
+        const session = this._createAdminSession({ method: 'passkey', credentialId: check.credentialId });
+        const secureAttr = challengeEntry.origin.startsWith('https:') ? '; Secure' : '';
+        const payload = JSON.stringify({
+          ok: true,
+          authenticated: true,
+          credentialId: check.credentialId,
+          expiresAt: new Date(session.expiresAt).toISOString(),
+        });
+        res.writeHead(200, {
+          'content-type': 'application/json; charset=utf-8',
+          'content-length': Buffer.byteLength(payload),
+          'set-cookie': `sv_admin_session=${session.token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=900${secureAttr}`,
+          'cache-control': 'no-store',
+        });
+        res.end(payload);
         return;
       }
 
@@ -800,6 +1068,21 @@ export class SecretVaultProxyDaemon {
         if (method === 'POST' && pathname === '/admin/totp/disable') {
           const disabled = this.store.disableTotp(body.code);
           sendJson(res, 200, disabled);
+          return;
+        }
+
+        if (method === 'POST' && pathname === '/admin/passkeys/enroll-token') {
+          const enrollToken = `enroll_${crypto.randomBytes(18).toString('hex')}`;
+          const expiresAt = Date.now() + 5 * 60 * 1000;
+          this._enrollTokens.set(enrollToken, { expiresAt });
+          sendJson(res, 200, { ok: true, enrollToken, expiresAt: new Date(expiresAt).toISOString() });
+          return;
+        }
+
+        if (method === 'DELETE' && pathname.startsWith('/admin/passkeys/')) {
+          const credId = decodeURIComponent(pathname.slice('/admin/passkeys/'.length));
+          const removed = this.store.removePasskey(credId);
+          sendJson(res, 200, { ok: true, removed, passkeys: this.store.listPasskeys() });
           return;
         }
       }

@@ -71,6 +71,21 @@ const scriptDaemonPath = path.join(ROOT, 'scripts/secret-vault-daemon.mjs');
 fs.copyFileSync(path.join(ROOT, 'bin/secret-vault-daemon'), scriptDaemonPath);
 fs.chmodSync(scriptDaemonPath, 0o755);
 
+// 4b. Bundle human admin CLI (for managing isolated secret-vaultd & enrolling Passkeys)
+await esbuild.build({
+  entryPoints: [path.join(ROOT, 'src/admin-entry.mjs')],
+  bundle: true,
+  format: 'esm',
+  platform: 'node',
+  target: 'node20',
+  outfile: path.join(ROOT, 'bin/secret-vault-admin'),
+});
+fs.chmodSync(path.join(ROOT, 'bin/secret-vault-admin'), 0o755);
+
+const scriptAdminPath = path.join(ROOT, 'scripts/secret-vault-admin.mjs');
+fs.copyFileSync(path.join(ROOT, 'bin/secret-vault-admin'), scriptAdminPath);
+fs.chmodSync(scriptAdminPath, 0o755);
+
 // 5. Create executable MCP launcher
 const launcherPath = path.join(ROOT, 'bin/secret-vault-mcp');
 fs.writeFileSync(

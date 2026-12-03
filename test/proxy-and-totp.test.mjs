@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import https from 'node:https';
@@ -14,6 +15,7 @@ import { isHostAllowed, narrowAllowedHosts, normalizeHostList, suggestAllowedHos
 import { PLACEHOLDER_PREFIX, SecretVaultProxyDaemon } from '../src/proxy-daemon.mjs';
 import { generateTotpCode, generateTotpSecret, verifyTotpCode } from '../src/totp.mjs';
 import { SecretVaultStore } from '../src/vault-store.mjs';
+import { base64UrlEncode } from '../src/webauthn.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -278,6 +280,145 @@ test('secret-vault-run --proxy CLI injects ONLY placeholder into child env and w
   } finally {
     if (legitServer) legitServer.close();
     if (attackerServer) attackerServer.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Passkey (WebAuthn ES256) enrollment, biometric UV enforcement, and session-based admin unlock work end-to-end', async () => {
+  const dir = makeTempDir();
+  const adminToken = 'test_static_admin_token_999';
+  let daemon;
+
+  try {
+    daemon = new SecretVaultProxyDaemon({
+      dataDir: path.join(dir, 'vault'),
+      proxyPort: 0,
+      controlPort: 0,
+      adminToken,
+    });
+    const info = await daemon.start();
+    const origin = `http://localhost:${info.controlPort}`;
+    const baseUrl = origin;
+    const rpId = 'localhost';
+
+    // 1. Unauthenticated caller CANNOT modify secrets or mint enroll tokens
+    const unauth = await fetch(`${baseUrl}/admin/secrets`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ name: 'BAD', value: '1234', allowedHosts: 'evil.com' }),
+    });
+    assert.equal(unauth.status, 401);
+
+    // 2. Admin mints a single-use enroll token
+    const enrollRes = await fetch(`${baseUrl}/admin/passkeys/enroll-token`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${adminToken}` },
+      body: '{}',
+    });
+    const { enrollToken } = await enrollRes.json();
+    assert.ok(enrollToken.startsWith('enroll_'));
+
+    // 3. Phone requests registration options using enrollToken
+    const regOptsRes = await fetch(`${baseUrl}/auth/passkey/register/options`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', origin },
+      body: JSON.stringify({ enrollToken }),
+    });
+    const regOpts = await regOptsRes.json();
+    assert.equal(regOptsRes.status, 200);
+    assert.equal(regOpts.rp.id, rpId);
+
+    // Simulate phone Secure Enclave P-256 keypair
+    const { publicKey, privateKey } = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+    const spkiDer = publicKey.export({ format: 'der', type: 'spki' });
+    const credentialId = base64UrlEncode(crypto.randomBytes(16));
+
+    const makeAuthData = (flags, signCount = 0) => {
+      const rpHash = crypto.createHash('sha256').update(rpId).digest();
+      const tail = Buffer.alloc(5);
+      tail[0] = flags;
+      tail.writeUInt32BE(signCount, 1);
+      return Buffer.concat([rpHash, tail]);
+    };
+
+    const regClientData = Buffer.from(
+      JSON.stringify({ type: 'webauthn.create', challenge: regOpts.challenge, origin }),
+      'utf8'
+    );
+    // flags = 0x05 (UP + UV set!)
+    const regAuthData = makeAuthData(0x05, 0);
+
+    const regVerifyRes = await fetch(`${baseUrl}/auth/passkey/register/verify`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', origin },
+      body: JSON.stringify({
+        label: 'Poco X7 Pro Fingerprint',
+        enrollToken,
+        credentialId,
+        clientDataJSON: base64UrlEncode(regClientData),
+        authenticatorData: base64UrlEncode(regAuthData),
+        publicKeySpki: base64UrlEncode(spkiDer),
+        publicKeyAlgorithm: -7,
+      }),
+    });
+    assert.equal(regVerifyRes.status, 200);
+
+    // 4. Reusing enrollToken MUST fail (single-use!)
+    const reuseEnroll = await fetch(`${baseUrl}/auth/passkey/register/options`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', origin },
+      body: JSON.stringify({ enrollToken }),
+    });
+    assert.equal(reuseEnroll.status, 401);
+
+    // 5. Authenticate with phone Passkey (signed ECDSA assertion) -> receives HttpOnly session cookie
+    const loginOptsRes = await fetch(`${baseUrl}/auth/passkey/login/options`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', origin },
+      body: '{}',
+    });
+    const loginOpts = await loginOptsRes.json();
+    assert.equal(loginOptsRes.status, 200);
+
+    const loginClientData = Buffer.from(
+      JSON.stringify({ type: 'webauthn.get', challenge: loginOpts.challenge, origin }),
+      'utf8'
+    );
+    const loginAuthData = makeAuthData(0x05, 0);
+    const signedBytes = Buffer.concat([loginAuthData, crypto.createHash('sha256').update(loginClientData).digest()]);
+    const signature = crypto.sign('sha256', signedBytes, privateKey);
+
+    const loginVerifyRes = await fetch(`${baseUrl}/auth/passkey/login/verify`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', origin },
+      body: JSON.stringify({
+        credentialId,
+        clientDataJSON: base64UrlEncode(loginClientData),
+        authenticatorData: base64UrlEncode(loginAuthData),
+        signature: base64UrlEncode(signature),
+      }),
+    });
+    assert.equal(loginVerifyRes.status, 200);
+    const setCookie = loginVerifyRes.headers.get('set-cookie') || '';
+    const sessionCookie = setCookie.split(';')[0];
+    assert.ok(sessionCookie.startsWith('sv_admin_session='));
+
+    // 6. Passkey session cookie unlocks /admin/secrets WITHOUT static adminToken!
+    const saveRes = await fetch(`${baseUrl}/admin/secrets`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', cookie: sessionCookie },
+      body: JSON.stringify({
+        name: 'PHONE_SAVED_KEY',
+        value: 'sk_saved_by_fingerprint_1234',
+        allowedHosts: 'api.openai.com',
+      }),
+    });
+    assert.equal(saveRes.status, 200);
+    const saveData = await saveRes.json();
+    assert.equal(saveData.saved.name, 'PHONE_SAVED_KEY');
+    assert.deepEqual(saveData.saved.allowedHosts, ['api.openai.com']);
+  } finally {
+    if (daemon) await daemon.stop();
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });

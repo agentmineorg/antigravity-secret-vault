@@ -2,8 +2,8 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "secret-vault",
   "displayName": "Secret Vault",
-  "version": "0.4.0",
-  "description": "Zero-exposure secret manager and MCP App with AES-256-GCM encryption, deterministic host-pinned HTTPS MITM proxy (placeholder tokens), revocable capability leases, and TOTP 2FA.",
+  "version": "0.5.0",
+  "description": "Zero-exposure secret manager and MCP App with AES-256-GCM encryption, deterministic host-pinned HTTPS MITM proxy (placeholder tokens), revocable capability leases, Passkey (WebAuthn) admin console, and TOTP 2FA.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "Open Secret Vault so I can manage my API keys",
