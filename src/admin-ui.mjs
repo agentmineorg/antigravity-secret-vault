@@ -127,6 +127,25 @@ export function renderAdminConsoleHtml() {
       background: linear-gradient(135deg, rgba(56, 189, 248, 0.14), rgba(99, 102, 241, 0.14));
       border: 1px solid rgba(56, 189, 248, 0.32);
     }
+    .approval-card {
+      background: linear-gradient(135deg, rgba(245, 158, 11, 0.16), rgba(37, 99, 235, 0.14));
+      border: 1.5px solid rgba(251, 191, 36, 0.55);
+      box-shadow: 0 0 0 3px rgba(251, 191, 36, 0.1);
+    }
+    .approval-card.high-risk {
+      background: linear-gradient(135deg, rgba(239, 68, 68, 0.18), rgba(245, 158, 11, 0.14));
+      border-color: rgba(248, 113, 113, 0.65);
+    }
+    .cmd-box {
+      background: #020617;
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      padding: 10px 12px;
+      font-size: 13px;
+      color: #f8fafc;
+      word-break: break-all;
+      white-space: pre-wrap;
+    }
     .btn {
       padding: 10px 14px;
       border-radius: 9px;
@@ -240,12 +259,15 @@ export function renderAdminConsoleHtml() {
           </div>
         </div>
         <div class="row">
+          <button class="btn small secondary hidden" id="btn-notify">Alerts</button>
           <span class="status-dot locked" id="lock-pill">Locked</span>
           <button class="btn small danger hidden" id="btn-lock">Lock</button>
         </div>
       </div>
       <div id="msg"></div>
     </div>
+
+    <div id="approvals-container" style="display:flex;flex-direction:column;gap:10px"></div>
 
     <div class="card hero-unlock hidden" id="enroll-card">
       <div class="title" style="font-size:15px">Register Your Device Fingerprint (Passkey)</div>
@@ -350,6 +372,7 @@ export function renderAdminConsoleHtml() {
       leases: [],
       audit: [],
       passkeys: [],
+      approvals: [],
       tab: params.get('tab') || 'secrets',
     };
 
@@ -415,18 +438,20 @@ export function renderAdminConsoleHtml() {
 
     async function refresh() {
       try {
-        const [health, sec, ls, aud, auth] = await Promise.all([
+        const [health, sec, ls, aud, auth, aprs] = await Promise.all([
           api('/health', { method: 'GET' }),
           api('/secrets', { method: 'GET' }),
           api('/leases', { method: 'GET' }),
           api('/audit?limit=30', { method: 'GET' }),
           api('/auth/status', { method: 'GET' }),
+          api('/approvals', { method: 'GET' }),
         ]);
         state.health = health;
         state.secrets = sec.secrets || [];
         state.leases = ls.leases || [];
         state.audit = aud.audit || [];
         state.passkeys = auth.passkeys || [];
+        state.approvals = aprs.approvals || [];
         state.unlocked = Boolean(auth.authenticated);
         render();
         if (state.unlocked && state.prefillName) {
@@ -519,8 +544,131 @@ export function renderAdminConsoleHtml() {
       await refresh();
     }
 
+    async function approveSudoWithPasskey(approvalId) {
+      if (!window.PublicKeyCredential) {
+        throw new Error('Passkeys require HTTPS (Tailscale Serve) or localhost.');
+      }
+      const opts = await api('/auth/passkey/approve/options', {
+        method: 'POST',
+        body: JSON.stringify({ approvalId }),
+      });
+      const assertion = await navigator.credentials.get({
+        publicKey: {
+          challenge: b64uToBuf(opts.challenge),
+          rpId: opts.rpId,
+          allowCredentials: (opts.allowCredentials || []).map((c) => ({
+            type: 'public-key',
+            id: b64uToBuf(c.id),
+          })),
+          userVerification: 'required',
+          timeout: 60000,
+        },
+      });
+      await api('/auth/passkey/approve/verify', {
+        method: 'POST',
+        body: JSON.stringify({
+          approvalId,
+          credentialId: assertion.id,
+          clientDataJSON: bufToB64u(assertion.response.clientDataJSON),
+          authenticatorData: bufToB64u(assertion.response.authenticatorData),
+          signature: bufToB64u(assertion.response.signature),
+        }),
+      });
+      notify('Sudo command approved with Fingerprint!', 'ok');
+      await refresh();
+    }
+
+    async function rejectSudoApproval(approvalId) {
+      await api('/approvals/' + encodeURIComponent(approvalId) + '/reject', {
+        method: 'POST',
+        body: '{}',
+      });
+      notify('Sudo command rejected.', 'info');
+      await refresh();
+    }
+
+    function alertUserNewApproval(apr) {
+      try {
+        if (navigator.vibrate) navigator.vibrate([180, 80, 180]);
+      } catch {}
+      try {
+        if ('Notification' in window && Notification.permission === 'granted') {
+          new Notification('Sudo Approval: ' + apr.hostname, {
+            body: apr.user + ' → ' + apr.targetUser + ': ' + apr.command,
+            icon: '/icon.svg',
+            tag: apr.id,
+            requireInteraction: true,
+          });
+        }
+      } catch {}
+    }
+
+    function renderApprovals() {
+      const now = Date.now();
+      const pending = (state.approvals || []).filter((a) => a.status === 'pending' && new Date(a.expiresAt).getTime() > now);
+      const container = $('approvals-container');
+      if (pending.length === 0) {
+        container.innerHTML = '';
+        return;
+      }
+      container.innerHTML = pending.map((a) => {
+        const secs = Math.max(0, Math.ceil((new Date(a.expiresAt).getTime() - now) / 1000));
+        return '<div class="card approval-card ' + (a.highRisk ? 'high-risk' : '') + '">' +
+          '<div class="row">' +
+            '<div>' +
+              '<div class="title" style="font-size:15px">' + (a.highRisk ? '⚠️ High-Risk Sudo Request' : 'Sudo Approval Requested') + '</div>' +
+              '<div class="subtitle mono">' + esc(a.user) + ' → ' + esc(a.targetUser) + ' @ ' + esc(a.hostname) + '</div>' +
+            '</div>' +
+            '<span class="badge warn mono">' + secs + 's</span>' +
+          '</div>' +
+          '<div class="cmd-box mono">' + esc(a.command) + '</div>' +
+          '<div class="row">' +
+            '<button class="btn primary" style="flex:1" data-approve-id="' + esc(a.id) + '">Approve with Fingerprint</button>' +
+            '<button class="btn danger" data-reject-id="' + esc(a.id) + '">Reject</button>' +
+          '</div>' +
+        '</div>';
+      }).join('');
+
+      document.querySelectorAll('[data-approve-id]').forEach((b) => {
+        b.onclick = () => approveSudoWithPasskey(b.dataset.approveId).catch((e) => notify(e.message, 'err'));
+      });
+      document.querySelectorAll('[data-reject-id]').forEach((b) => {
+        b.onclick = () => rejectSudoApproval(b.dataset.rejectId).catch((e) => notify(e.message, 'err'));
+      });
+    }
+
+    function connectApprovalStream() {
+      try {
+        const es = new EventSource('/approvals/stream');
+        es.addEventListener('snapshot', (ev) => {
+          const data = JSON.parse(ev.data || '{}');
+          if (Array.isArray(data.approvals)) {
+            state.approvals = data.approvals;
+            renderApprovals();
+          }
+        });
+        es.addEventListener('approval_created', (ev) => {
+          const apr = JSON.parse(ev.data || '{}');
+          state.approvals = [apr, ...(state.approvals || []).filter((x) => x.id !== apr.id)];
+          renderApprovals();
+          alertUserNewApproval(apr);
+        });
+        es.addEventListener('approval_updated', (ev) => {
+          const apr = JSON.parse(ev.data || '{}');
+          state.approvals = (state.approvals || []).map((x) => (x.id === apr.id ? apr : x));
+          renderApprovals();
+        });
+      } catch {}
+    }
+
     function render() {
+      renderApprovals();
       const h = state.health;
+      if ('Notification' in window && Notification.permission !== 'granted') {
+        $('btn-notify').classList.remove('hidden');
+      } else {
+        $('btn-notify').classList.add('hidden');
+      }
       const activeLeases = state.leases.filter((l) => l.active);
       $('status-line').textContent = h
         ? 'Proxy ' + h.proxyHost + ':' + h.proxyPort + ' · OS-isolated secret-vaultd'
@@ -672,6 +820,17 @@ export function renderAdminConsoleHtml() {
       try { await api('/leases/revoke-all', { method: 'POST', body: '{}' }); notify('All active leases revoked.', 'info'); refresh(); } catch (e) { notify(e.message, 'err'); }
     };
 
+    $('btn-notify').onclick = async () => {
+      if ('Notification' in window) {
+        const perm = await Notification.requestPermission();
+        notify(perm === 'granted' ? 'Local alerts enabled (no external service).' : 'Alerts permission: ' + perm, 'info');
+        render();
+      }
+    };
+    setInterval(() => {
+      if ((state.approvals || []).some((a) => a.status === 'pending')) renderApprovals();
+    }, 1000);
+    connectApprovalStream();
     refresh();
   </script>
 </body>

@@ -86,6 +86,21 @@ const scriptAdminPath = path.join(ROOT, 'scripts/secret-vault-admin.mjs');
 fs.copyFileSync(path.join(ROOT, 'bin/secret-vault-admin'), scriptAdminPath);
 fs.chmodSync(scriptAdminPath, 0o755);
 
+// 4c. Bundle Linux PAM Passkey sudo helper
+await esbuild.build({
+  entryPoints: [path.join(ROOT, 'src/pam-passkey-sudo.mjs')],
+  bundle: true,
+  format: 'esm',
+  platform: 'node',
+  target: 'node20',
+  outfile: path.join(ROOT, 'bin/pam-passkey-sudo'),
+});
+fs.chmodSync(path.join(ROOT, 'bin/pam-passkey-sudo'), 0o755);
+
+const scriptPamPath = path.join(ROOT, 'scripts/pam-passkey-sudo.mjs');
+fs.copyFileSync(path.join(ROOT, 'bin/pam-passkey-sudo'), scriptPamPath);
+fs.chmodSync(scriptPamPath, 0o755);
+
 // 5. Create executable MCP launcher
 const launcherPath = path.join(ROOT, 'bin/secret-vault-mcp');
 fs.writeFileSync(

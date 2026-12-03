@@ -13,6 +13,7 @@ const execFileAsync = promisify(execFile);
 import { LocalCertificateAuthority } from '../src/ca.mjs';
 import { isHostAllowed, narrowAllowedHosts, normalizeHostList, suggestAllowedHosts } from '../src/host-policy.mjs';
 import { PLACEHOLDER_PREFIX, SecretVaultProxyDaemon } from '../src/proxy-daemon.mjs';
+import { evaluateSudoCommandPolicy } from '../src/sudo-policy.mjs';
 import { generateTotpCode, generateTotpSecret, verifyTotpCode } from '../src/totp.mjs';
 import { SecretVaultStore } from '../src/vault-store.mjs';
 import { base64UrlEncode } from '../src/webauthn.mjs';
@@ -417,6 +418,112 @@ test('Passkey (WebAuthn ES256) enrollment, biometric UV enforcement, and session
     const saveData = await saveRes.json();
     assert.equal(saveData.saved.name, 'PHONE_SAVED_KEY');
     assert.deepEqual(saveData.saved.allowedHosts, ['api.openai.com']);
+
+    // 7. PWA manifest & SVG icon routes work
+    const manifestRes = await fetch(`${baseUrl}/manifest.webmanifest`);
+    assert.equal(manifestRes.status, 200);
+    const manifest = await manifestRes.json();
+    assert.equal(manifest.display, 'standalone');
+    const iconRes = await fetch(`${baseUrl}/icon.svg`);
+    assert.equal(iconRes.status, 200);
+    assert.ok((await iconRes.text()).includes('<svg'));
+
+    // 8. Sudo anti-tamper policy hard-blocks sensitive paths
+    assert.equal(evaluateSudoCommandPolicy('sudo cat /var/lib/secret-vault/vault.json').hardBlocked, true);
+    assert.equal(evaluateSudoCommandPolicy('sudo visudo').hardBlocked, true);
+    assert.equal(evaluateSudoCommandPolicy('sudo apt-get install -y ffmpeg').allowed, true);
+
+    const blockedApr = await fetch(`${baseUrl}/admin/approvals`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${adminToken}` },
+      body: JSON.stringify({
+        user: 'vuos',
+        hostname: 'test-pc',
+        command: 'sudo cat /var/lib/secret-vault/vault.json',
+      }),
+    });
+    assert.equal(blockedApr.status, 403);
+
+    // 9. Legitimate sudo approval: long-poll /wait wakes up immediately when phone signs fresh Passkey challenge
+    const createAprRes = await fetch(`${baseUrl}/admin/approvals`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${adminToken}` },
+      body: JSON.stringify({
+        user: 'vuos',
+        hostname: 'test-pc',
+        command: 'sudo apt-get install -y jq',
+        timeoutSeconds: 30,
+      }),
+    });
+    assert.equal(createAprRes.status, 200);
+    const { approval } = await createAprRes.json();
+    assert.equal(approval.status, 'pending');
+
+    // Start long-poll waiter (simulating pam-passkey-sudo)
+    const waitPromise = fetch(`${baseUrl}/admin/approvals/${encodeURIComponent(approval.id)}/wait`, {
+      headers: { authorization: `Bearer ${adminToken}` },
+    }).then((r) => r.json());
+
+    // Phone requests fresh WebAuthn approval challenge bound strictly to approval.id
+    const aprOptsRes = await fetch(`${baseUrl}/auth/passkey/approve/options`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', origin },
+      body: JSON.stringify({ approvalId: approval.id }),
+    });
+    assert.equal(aprOptsRes.status, 200);
+    const aprOpts = await aprOptsRes.json();
+
+    const aprClientData = Buffer.from(
+      JSON.stringify({ type: 'webauthn.get', challenge: aprOpts.challenge, origin }),
+      'utf8'
+    );
+    const aprAuthData = makeAuthData(0x05, 0);
+    const aprSigned = Buffer.concat([aprAuthData, crypto.createHash('sha256').update(aprClientData).digest()]);
+    const aprSig = crypto.sign('sha256', aprSigned, privateKey);
+
+    const aprVerifyRes = await fetch(`${baseUrl}/auth/passkey/approve/verify`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', origin },
+      body: JSON.stringify({
+        approvalId: approval.id,
+        credentialId,
+        clientDataJSON: base64UrlEncode(aprClientData),
+        authenticatorData: base64UrlEncode(aprAuthData),
+        signature: base64UrlEncode(aprSig),
+      }),
+    });
+    assert.equal(aprVerifyRes.status, 200);
+
+    // Waiter resolves immediately with status === 'approved'
+    const waitResult = await waitPromise;
+    assert.equal(waitResult.approval.status, 'approved');
+    assert.equal(waitResult.approval.approvedByCredentialId, credentialId);
+
+    // 10. Second sudo request rejected with 1 tap wakes up waiter with status === 'rejected'
+    const rejCreate = await fetch(`${baseUrl}/admin/approvals`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${adminToken}` },
+      body: JSON.stringify({
+        user: 'vuos',
+        hostname: 'test-pc',
+        command: 'sudo rm -rf /tmp/demo',
+        timeoutSeconds: 30,
+      }),
+    }).then((r) => r.json());
+    assert.equal(rejCreate.approval.highRisk, true);
+
+    const rejWait = fetch(`${baseUrl}/admin/approvals/${encodeURIComponent(rejCreate.approval.id)}/wait`, {
+      headers: { authorization: `Bearer ${adminToken}` },
+    }).then((r) => r.json());
+
+    const rejRes = await fetch(`${baseUrl}/approvals/${encodeURIComponent(rejCreate.approval.id)}/reject`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: '{}',
+    });
+    assert.equal(rejRes.status, 200);
+    const rejFinal = await rejWait;
+    assert.equal(rejFinal.approval.status, 'rejected');
   } finally {
     if (daemon) await daemon.stop();
     fs.rmSync(dir, { recursive: true, force: true });

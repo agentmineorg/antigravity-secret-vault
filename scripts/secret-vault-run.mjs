@@ -8,6 +8,7 @@ import { spawn } from "node:child_process";
 
 // src/proxy-daemon.mjs
 import crypto5 from "node:crypto";
+import { EventEmitter } from "node:events";
 import fs3 from "node:fs";
 import http from "node:http";
 import https from "node:https";
@@ -133,6 +134,25 @@ function renderAdminConsoleHtml() {
       background: linear-gradient(135deg, rgba(56, 189, 248, 0.14), rgba(99, 102, 241, 0.14));
       border: 1px solid rgba(56, 189, 248, 0.32);
     }
+    .approval-card {
+      background: linear-gradient(135deg, rgba(245, 158, 11, 0.16), rgba(37, 99, 235, 0.14));
+      border: 1.5px solid rgba(251, 191, 36, 0.55);
+      box-shadow: 0 0 0 3px rgba(251, 191, 36, 0.1);
+    }
+    .approval-card.high-risk {
+      background: linear-gradient(135deg, rgba(239, 68, 68, 0.18), rgba(245, 158, 11, 0.14));
+      border-color: rgba(248, 113, 113, 0.65);
+    }
+    .cmd-box {
+      background: #020617;
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      padding: 10px 12px;
+      font-size: 13px;
+      color: #f8fafc;
+      word-break: break-all;
+      white-space: pre-wrap;
+    }
     .btn {
       padding: 10px 14px;
       border-radius: 9px;
@@ -246,12 +266,15 @@ function renderAdminConsoleHtml() {
           </div>
         </div>
         <div class="row">
+          <button class="btn small secondary hidden" id="btn-notify">Alerts</button>
           <span class="status-dot locked" id="lock-pill">Locked</span>
           <button class="btn small danger hidden" id="btn-lock">Lock</button>
         </div>
       </div>
       <div id="msg"></div>
     </div>
+
+    <div id="approvals-container" style="display:flex;flex-direction:column;gap:10px"></div>
 
     <div class="card hero-unlock hidden" id="enroll-card">
       <div class="title" style="font-size:15px">Register Your Device Fingerprint (Passkey)</div>
@@ -356,6 +379,7 @@ function renderAdminConsoleHtml() {
       leases: [],
       audit: [],
       passkeys: [],
+      approvals: [],
       tab: params.get('tab') || 'secrets',
     };
 
@@ -421,18 +445,20 @@ function renderAdminConsoleHtml() {
 
     async function refresh() {
       try {
-        const [health, sec, ls, aud, auth] = await Promise.all([
+        const [health, sec, ls, aud, auth, aprs] = await Promise.all([
           api('/health', { method: 'GET' }),
           api('/secrets', { method: 'GET' }),
           api('/leases', { method: 'GET' }),
           api('/audit?limit=30', { method: 'GET' }),
           api('/auth/status', { method: 'GET' }),
+          api('/approvals', { method: 'GET' }),
         ]);
         state.health = health;
         state.secrets = sec.secrets || [];
         state.leases = ls.leases || [];
         state.audit = aud.audit || [];
         state.passkeys = auth.passkeys || [];
+        state.approvals = aprs.approvals || [];
         state.unlocked = Boolean(auth.authenticated);
         render();
         if (state.unlocked && state.prefillName) {
@@ -525,8 +551,131 @@ function renderAdminConsoleHtml() {
       await refresh();
     }
 
+    async function approveSudoWithPasskey(approvalId) {
+      if (!window.PublicKeyCredential) {
+        throw new Error('Passkeys require HTTPS (Tailscale Serve) or localhost.');
+      }
+      const opts = await api('/auth/passkey/approve/options', {
+        method: 'POST',
+        body: JSON.stringify({ approvalId }),
+      });
+      const assertion = await navigator.credentials.get({
+        publicKey: {
+          challenge: b64uToBuf(opts.challenge),
+          rpId: opts.rpId,
+          allowCredentials: (opts.allowCredentials || []).map((c) => ({
+            type: 'public-key',
+            id: b64uToBuf(c.id),
+          })),
+          userVerification: 'required',
+          timeout: 60000,
+        },
+      });
+      await api('/auth/passkey/approve/verify', {
+        method: 'POST',
+        body: JSON.stringify({
+          approvalId,
+          credentialId: assertion.id,
+          clientDataJSON: bufToB64u(assertion.response.clientDataJSON),
+          authenticatorData: bufToB64u(assertion.response.authenticatorData),
+          signature: bufToB64u(assertion.response.signature),
+        }),
+      });
+      notify('Sudo command approved with Fingerprint!', 'ok');
+      await refresh();
+    }
+
+    async function rejectSudoApproval(approvalId) {
+      await api('/approvals/' + encodeURIComponent(approvalId) + '/reject', {
+        method: 'POST',
+        body: '{}',
+      });
+      notify('Sudo command rejected.', 'info');
+      await refresh();
+    }
+
+    function alertUserNewApproval(apr) {
+      try {
+        if (navigator.vibrate) navigator.vibrate([180, 80, 180]);
+      } catch {}
+      try {
+        if ('Notification' in window && Notification.permission === 'granted') {
+          new Notification('Sudo Approval: ' + apr.hostname, {
+            body: apr.user + ' \u2192 ' + apr.targetUser + ': ' + apr.command,
+            icon: '/icon.svg',
+            tag: apr.id,
+            requireInteraction: true,
+          });
+        }
+      } catch {}
+    }
+
+    function renderApprovals() {
+      const now = Date.now();
+      const pending = (state.approvals || []).filter((a) => a.status === 'pending' && new Date(a.expiresAt).getTime() > now);
+      const container = $('approvals-container');
+      if (pending.length === 0) {
+        container.innerHTML = '';
+        return;
+      }
+      container.innerHTML = pending.map((a) => {
+        const secs = Math.max(0, Math.ceil((new Date(a.expiresAt).getTime() - now) / 1000));
+        return '<div class="card approval-card ' + (a.highRisk ? 'high-risk' : '') + '">' +
+          '<div class="row">' +
+            '<div>' +
+              '<div class="title" style="font-size:15px">' + (a.highRisk ? '\u26A0\uFE0F High-Risk Sudo Request' : 'Sudo Approval Requested') + '</div>' +
+              '<div class="subtitle mono">' + esc(a.user) + ' \u2192 ' + esc(a.targetUser) + ' @ ' + esc(a.hostname) + '</div>' +
+            '</div>' +
+            '<span class="badge warn mono">' + secs + 's</span>' +
+          '</div>' +
+          '<div class="cmd-box mono">' + esc(a.command) + '</div>' +
+          '<div class="row">' +
+            '<button class="btn primary" style="flex:1" data-approve-id="' + esc(a.id) + '">Approve with Fingerprint</button>' +
+            '<button class="btn danger" data-reject-id="' + esc(a.id) + '">Reject</button>' +
+          '</div>' +
+        '</div>';
+      }).join('');
+
+      document.querySelectorAll('[data-approve-id]').forEach((b) => {
+        b.onclick = () => approveSudoWithPasskey(b.dataset.approveId).catch((e) => notify(e.message, 'err'));
+      });
+      document.querySelectorAll('[data-reject-id]').forEach((b) => {
+        b.onclick = () => rejectSudoApproval(b.dataset.rejectId).catch((e) => notify(e.message, 'err'));
+      });
+    }
+
+    function connectApprovalStream() {
+      try {
+        const es = new EventSource('/approvals/stream');
+        es.addEventListener('snapshot', (ev) => {
+          const data = JSON.parse(ev.data || '{}');
+          if (Array.isArray(data.approvals)) {
+            state.approvals = data.approvals;
+            renderApprovals();
+          }
+        });
+        es.addEventListener('approval_created', (ev) => {
+          const apr = JSON.parse(ev.data || '{}');
+          state.approvals = [apr, ...(state.approvals || []).filter((x) => x.id !== apr.id)];
+          renderApprovals();
+          alertUserNewApproval(apr);
+        });
+        es.addEventListener('approval_updated', (ev) => {
+          const apr = JSON.parse(ev.data || '{}');
+          state.approvals = (state.approvals || []).map((x) => (x.id === apr.id ? apr : x));
+          renderApprovals();
+        });
+      } catch {}
+    }
+
     function render() {
+      renderApprovals();
       const h = state.health;
+      if ('Notification' in window && Notification.permission !== 'granted') {
+        $('btn-notify').classList.remove('hidden');
+      } else {
+        $('btn-notify').classList.add('hidden');
+      }
       const activeLeases = state.leases.filter((l) => l.active);
       $('status-line').textContent = h
         ? 'Proxy ' + h.proxyHost + ':' + h.proxyPort + ' \xB7 OS-isolated secret-vaultd'
@@ -678,6 +827,17 @@ function renderAdminConsoleHtml() {
       try { await api('/leases/revoke-all', { method: 'POST', body: '{}' }); notify('All active leases revoked.', 'info'); refresh(); } catch (e) { notify(e.message, 'err'); }
     };
 
+    $('btn-notify').onclick = async () => {
+      if ('Notification' in window) {
+        const perm = await Notification.requestPermission();
+        notify(perm === 'granted' ? 'Local alerts enabled (no external service).' : 'Alerts permission: ' + perm, 'info');
+        render();
+      }
+    };
+    setInterval(() => {
+      if ((state.approvals || []).some((a) => a.status === 'pending')) renderApprovals();
+    }, 1000);
+    connectApprovalStream();
     refresh();
   </script>
 </body>
@@ -1818,6 +1978,55 @@ var LocalCertificateAuthority = class {
   }
 };
 
+// src/sudo-policy.mjs
+var HARD_DENY_PATTERNS = [
+  /\/var\/lib\/secret-vault/i,
+  /\.master\.key/i,
+  /daemon\.env/i,
+  /\/etc\/sudoers/i,
+  /\bvisudo\b/i,
+  /\/etc\/pam\.d/i,
+  /\/etc\/shadow/i,
+  /vuos-nopasswd/i,
+  /pam-passkey-sudo/i
+];
+var HIGH_RISK_PATTERNS = [
+  /\b(bash|sh|zsh|fish|dash|su|login)\b/i,
+  /\b(rm\s+-rf|dd\s+|mkfs|fdisk|parted|chmod\s+777|chown\s+root)\b/i,
+  /\b(useradd|usermod|passwd|chpasswd)\b/i,
+  /\/usr\/local\/lib\/antigravity-secret-vault/i,
+  /\bsystemctl\s+(stop|disable|mask)\s+secret-vaultd\b/i
+];
+function evaluateSudoCommandPolicy(command) {
+  const cmd = String(command ?? "").trim();
+  if (!cmd) {
+    return { allowed: false, hardBlocked: true, highRisk: true, reason: "Empty command is not permitted." };
+  }
+  for (const re of HARD_DENY_PATTERNS) {
+    if (re.test(cmd)) {
+      return {
+        allowed: false,
+        hardBlocked: true,
+        highRisk: true,
+        reason: `Hard-blocked by Secret Vault anti-tamper policy (matched ${re.source}). Use manual terminal password instead.`
+      };
+    }
+  }
+  let highRisk = false;
+  for (const re of HIGH_RISK_PATTERNS) {
+    if (re.test(cmd)) {
+      highRisk = true;
+      break;
+    }
+  }
+  return {
+    allowed: true,
+    hardBlocked: false,
+    highRisk,
+    reason: null
+  };
+}
+
 // src/webauthn.mjs
 import crypto4 from "node:crypto";
 function base64UrlEncode(buf) {
@@ -2081,6 +2290,10 @@ var SecretVaultProxyDaemon = class {
     this._passkeyChallenges = /* @__PURE__ */ new Map();
     this._enrollTokens = /* @__PURE__ */ new Map();
     this._adminSessions = /* @__PURE__ */ new Map();
+    this._approvals = /* @__PURE__ */ new Map();
+    this._approvalEvents = new EventEmitter();
+    this._approvalEvents.setMaxListeners(100);
+    this._sseClients = /* @__PURE__ */ new Set();
     this._proxyServer = null;
     this._mitmHttpServer = null;
     this._controlServer = null;
@@ -2592,6 +2805,156 @@ CA signing error: ${err.message}`);
     this._adminSessions.set(token, { expiresAt, method, credentialId });
     return { token, expiresAt };
   }
+  _broadcastSse(eventName, payload) {
+    const frame = `event: ${eventName}
+data: ${JSON.stringify(payload)}
+
+`;
+    for (const clientRes of this._sseClients) {
+      try {
+        clientRes.write(frame);
+      } catch {
+        this._sseClients.delete(clientRes);
+      }
+    }
+  }
+  _sweepExpiredApprovals() {
+    const now = Date.now();
+    for (const apr of this._approvals.values()) {
+      if (apr.status === "pending" && apr.expiresAt <= now) {
+        apr.status = "expired";
+        apr.resolvedAt = new Date(now).toISOString();
+        this._recordAudit({
+          action: "SUDO_EXPIRED",
+          approvalId: apr.id,
+          targetHost: apr.hostname,
+          secretName: `sudo:${apr.user}`
+        });
+        this._approvalEvents.emit(`resolved:${apr.id}`, apr);
+        this._broadcastSse("approval_updated", this._serializeApproval(apr));
+      }
+    }
+  }
+  _serializeApproval(apr) {
+    return {
+      id: apr.id,
+      kind: apr.kind,
+      user: apr.user,
+      targetUser: apr.targetUser,
+      hostname: apr.hostname,
+      command: apr.command,
+      tty: apr.tty,
+      highRisk: Boolean(apr.highRisk),
+      status: apr.status,
+      createdAt: apr.createdAt,
+      expiresAt: new Date(apr.expiresAt).toISOString(),
+      resolvedAt: apr.resolvedAt || null,
+      approvedByCredentialId: apr.approvedByCredentialId || null
+    };
+  }
+  listApprovals() {
+    this._sweepExpiredApprovals();
+    return [...this._approvals.values()].sort((a, b) => b.createdAt.localeCompare(a.createdAt)).slice(0, 30).map((a) => this._serializeApproval(a));
+  }
+  createSudoApproval({ user = "unknown", targetUser = "root", hostname = "localhost", command = "", tty = "", timeoutSeconds = 90 }) {
+    const policy = evaluateSudoCommandPolicy(command);
+    if (!policy.allowed) {
+      this._recordAudit({
+        action: "SUDO_HARD_BLOCKED",
+        secretName: `sudo:${user}`,
+        targetHost: hostname,
+        path: String(command).slice(0, 120)
+      });
+      const err = new Error(policy.reason);
+      err.statusCode = 403;
+      throw err;
+    }
+    const ttlSec = Math.max(10, Math.min(Number(timeoutSeconds || 90), 300));
+    const now = Date.now();
+    const id = `apr_${crypto5.randomBytes(8).toString("hex")}`;
+    const approval = {
+      id,
+      kind: "sudo",
+      user: String(user),
+      targetUser: String(targetUser),
+      hostname: String(hostname),
+      command: String(command).trim(),
+      tty: String(tty || ""),
+      highRisk: policy.highRisk,
+      status: "pending",
+      createdAt: new Date(now).toISOString(),
+      expiresAt: now + ttlSec * 1e3,
+      resolvedAt: null,
+      approvedByCredentialId: null
+    };
+    this._approvals.set(id, approval);
+    if (this._approvals.size > 100) {
+      const oldest = this._approvals.keys().next().value;
+      this._approvals.delete(oldest);
+    }
+    const timer = setTimeout(() => {
+      this._sweepExpiredApprovals();
+    }, ttlSec * 1e3 + 50);
+    timer.unref?.();
+    const serialized = this._serializeApproval(approval);
+    this._recordAudit({
+      action: "SUDO_REQUESTED",
+      approvalId: id,
+      secretName: `sudo:${user}`,
+      targetHost: hostname,
+      path: approval.command.slice(0, 120)
+    });
+    this._broadcastSse("approval_created", serialized);
+    return serialized;
+  }
+  resolveApproval(id, status, { credentialId = null } = {}) {
+    this._sweepExpiredApprovals();
+    const apr = this._approvals.get(id);
+    if (!apr) {
+      const err = new Error(`Approval request "${id}" not found.`);
+      err.statusCode = 404;
+      throw err;
+    }
+    if (apr.status !== "pending") {
+      const err = new Error(`Approval request "${id}" is already ${apr.status}.`);
+      err.statusCode = 409;
+      throw err;
+    }
+    apr.status = status;
+    apr.resolvedAt = (/* @__PURE__ */ new Date()).toISOString();
+    if (credentialId) apr.approvedByCredentialId = credentialId;
+    this._recordAudit({
+      action: status === "approved" ? "SUDO_APPROVED" : "SUDO_REJECTED",
+      approvalId: id,
+      secretName: `sudo:${apr.user}`,
+      targetHost: apr.hostname,
+      path: apr.command.slice(0, 120)
+    });
+    const serialized = this._serializeApproval(apr);
+    this._approvalEvents.emit(`resolved:${id}`, apr);
+    this._broadcastSse("approval_updated", serialized);
+    return serialized;
+  }
+  waitForApproval(id) {
+    this._sweepExpiredApprovals();
+    const apr = this._approvals.get(id);
+    if (!apr) return Promise.resolve(null);
+    if (apr.status !== "pending") return Promise.resolve(this._serializeApproval(apr));
+    return new Promise((resolve) => {
+      const remainingMs = Math.max(50, apr.expiresAt - Date.now() + 100);
+      const onResolved = (updated) => {
+        clearTimeout(timer);
+        resolve(this._serializeApproval(updated));
+      };
+      const timer = setTimeout(() => {
+        this._approvalEvents.off(`resolved:${id}`, onResolved);
+        this._sweepExpiredApprovals();
+        resolve(this._serializeApproval(this._approvals.get(id) || apr));
+      }, remainingMs);
+      timer.unref?.();
+      this._approvalEvents.once(`resolved:${id}`, onResolved);
+    });
+  }
   _checkAdminAuth(req) {
     const cookieToken = this._parseCookie(req, "sv_admin_session");
     const authHeader = String(req.headers.authorization || "");
@@ -2875,6 +3238,110 @@ CA signing error: ${err.message}`);
         sendJson(res, 200, this.revokeLease(leaseId));
         return;
       }
+      if (method === "GET" && pathname === "/approvals") {
+        sendJson(res, 200, { ok: true, approvals: this.listApprovals() });
+        return;
+      }
+      if (method === "GET" && pathname === "/approvals/stream") {
+        res.writeHead(200, {
+          "content-type": "text/event-stream; charset=utf-8",
+          "cache-control": "no-cache, no-transform",
+          connection: "keep-alive"
+        });
+        res.write(`event: snapshot
+data: ${JSON.stringify({ approvals: this.listApprovals() })}
+
+`);
+        this._sseClients.add(res);
+        const heartbeat = setInterval(() => {
+          try {
+            res.write(": ping\n\n");
+          } catch {
+            clearInterval(heartbeat);
+            this._sseClients.delete(res);
+          }
+        }, 2e4);
+        heartbeat.unref?.();
+        req.on("close", () => {
+          clearInterval(heartbeat);
+          this._sseClients.delete(res);
+        });
+        return;
+      }
+      if (method === "POST" && pathname.startsWith("/approvals/") && pathname.endsWith("/reject")) {
+        const id = decodeURIComponent(
+          pathname.slice("/approvals/".length, pathname.length - "/reject".length)
+        );
+        const updated = this.resolveApproval(id, "rejected");
+        sendJson(res, 200, { ok: true, approval: updated });
+        return;
+      }
+      if (method === "POST" && pathname === "/auth/passkey/approve/options") {
+        const body = await readJsonBody(req);
+        this._sweepExpiredApprovals();
+        const apr = this._approvals.get(body.approvalId);
+        if (!apr || apr.status !== "pending") {
+          sendJson(res, 404, { error: "Approval request is missing, already resolved, or expired." });
+          return;
+        }
+        const { origin, rpId } = this._resolveRequestOrigin(req);
+        const passkeys = this.store.listPasskeys().filter((p) => !p.rpId || p.rpId === rpId);
+        if (passkeys.length === 0) {
+          sendJson(res, 400, { error: `No Passkeys registered for host "${rpId}".` });
+          return;
+        }
+        const challenge = generateChallenge();
+        this._passkeyChallenges.set(challenge, {
+          kind: "approve",
+          approvalId: apr.id,
+          origin,
+          rpId,
+          expiresAt: Math.min(Date.now() + 9e4, apr.expiresAt + 5e3)
+        });
+        sendJson(res, 200, {
+          challenge,
+          rpId,
+          approvalId: apr.id,
+          allowCredentials: passkeys.map((p) => ({ id: p.credentialId, type: "public-key" }))
+        });
+        return;
+      }
+      if (method === "POST" && pathname === "/auth/passkey/approve/verify") {
+        const body = await readJsonBody(req);
+        const clientData = JSON.parse(
+          Buffer.from(
+            String(body.clientDataJSON || "").replace(/-/g, "+").replace(/_/g, "/"),
+            "base64"
+          ).toString("utf8")
+        );
+        const challengeEntry = this._passkeyChallenges.get(clientData.challenge);
+        this._passkeyChallenges.delete(clientData.challenge);
+        if (!challengeEntry || challengeEntry.kind !== "approve" || challengeEntry.approvalId !== body.approvalId || challengeEntry.expiresAt <= Date.now()) {
+          sendJson(res, 400, { error: "Biometric approval challenge expired or mismatched." });
+          return;
+        }
+        const stored = this.store.getPasskeyRecord(body.credentialId);
+        if (!stored) {
+          sendJson(res, 401, { error: "Unrecognized Passkey credential." });
+          return;
+        }
+        const check = verifyPasskeyAuthentication({
+          credentialId: body.credentialId,
+          clientDataJSON: body.clientDataJSON,
+          authenticatorData: body.authenticatorData,
+          signature: body.signature,
+          storedPasskey: stored,
+          expectedChallenge: clientData.challenge,
+          expectedOrigin: challengeEntry.origin,
+          expectedRpId: challengeEntry.rpId
+        });
+        this.store.updatePasskeyUsage(check.credentialId, check.nextSignCount);
+        const updated = this.resolveApproval(body.approvalId, "approved", {
+          credentialId: check.credentialId
+        });
+        sendJson(res, 200, { ok: true, approval: updated });
+        return;
+      }
       if (pathname.startsWith("/admin/")) {
         if (!this._checkAdminAuth(req)) {
           sendJson(res, 401, { error: "Unauthorized: valid admin bearer token required." });
@@ -2929,6 +3396,30 @@ CA signing error: ${err.message}`);
           sendJson(res, 200, { ok: true, enrollToken, expiresAt: new Date(expiresAt).toISOString() });
           return;
         }
+        if (method === "POST" && pathname === "/admin/approvals") {
+          const approval = this.createSudoApproval({
+            user: body.user,
+            targetUser: body.targetUser,
+            hostname: body.hostname,
+            command: body.command,
+            tty: body.tty,
+            timeoutSeconds: body.timeoutSeconds
+          });
+          sendJson(res, 200, { ok: true, approval });
+          return;
+        }
+        if (method === "GET" && pathname.startsWith("/admin/approvals/") && pathname.endsWith("/wait")) {
+          const id = decodeURIComponent(
+            pathname.slice("/admin/approvals/".length, pathname.length - "/wait".length)
+          );
+          const result = await this.waitForApproval(id);
+          if (!result) {
+            sendJson(res, 404, { error: `Approval "${id}" not found.` });
+            return;
+          }
+          sendJson(res, 200, { ok: true, approval: result });
+          return;
+        }
         if (method === "DELETE" && pathname.startsWith("/admin/passkeys/")) {
           const credId = decodeURIComponent(pathname.slice("/admin/passkeys/".length));
           const removed = this.store.removePasskey(credId);
@@ -2938,7 +3429,7 @@ CA signing error: ${err.message}`);
       }
       sendJson(res, 404, { error: "Not found" });
     } catch (err) {
-      sendJson(res, 400, { error: err?.message || "Request failed" });
+      sendJson(res, err?.statusCode || 400, { error: err?.message || "Request failed" });
     }
   }
   async start() {
@@ -3032,6 +3523,13 @@ CA signing error: ${err.message}`);
   }
   async stop() {
     this.revokeAllLeases();
+    for (const clientRes of this._sseClients) {
+      try {
+        clientRes.end();
+      } catch {
+      }
+    }
+    this._sseClients.clear();
     const closeServer = (srv) => new Promise((resolve) => {
       if (!srv) return resolve();
       srv.close(() => resolve());

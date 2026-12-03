@@ -1,6 +1,6 @@
 {
   "name": "antigravity-secret-vault",
-  "version": "0.5.1",
+  "version": "0.6.0",
   "description": "Zero-exposure secret manager plugin and MCP App for Google Antigravity with AES-256-GCM encryption, deterministic host-pinned HTTPS MITM proxy, capability leases, Passkeys (WebAuthn), and TOTP 2FA",
   "license": "MIT",
   "author": "g8d3 (https://github.com/g8d3)",
