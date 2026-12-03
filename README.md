@@ -25,7 +25,7 @@ Agent calls request_secret("GEMINI_API_KEY")
 Antigravity renders isolated MCP App card (type="password") inline in chat
         │
         ▼  app.callServerTool("vault_save_secret")  [visibility: ["app"] — hidden from model]
-Local MCP server writes ${PLUGIN_DATA}/vault.json (atomic write, 0700 dir / 0600 file)
+Local MCP server writes ${PLUGIN_DATA}/vault.json (AES-256-GCM encrypted at rest, atomic write, 0700 dir / 0600 file)
         │
         ▼  app.sendMessage("I securely saved GEMINI_API_KEY (AIza••••1234)...")
 Agent runs commands via `node .../scripts/secret-vault-run.mjs --secret GEMINI_API_KEY -- <cmd>`
@@ -42,7 +42,8 @@ Agent runs commands via `node .../scripts/secret-vault-run.mjs --secret GEMINI_A
   - `vault_save_secret`, `vault_delete_secret`, and `vault_list_secrets` declare `_meta.ui.visibility = ["app"]` — only the isolated MCP App iframe can invoke them.
   - Model-visible tools (`list_secrets`, `has_secret`) return only secret names, descriptions, timestamps, and masked previews (`AIza••••1234`).
   - Bundled security rule (`rules/AGENTS.md`) instructs the agent never to ask for raw keys in chat or read `vault.json`.
-- **Cross-Platform Safe Runner (`scripts/secret-vault-run.mjs`):** Pure Node.js (`>= 20`) wrapper that works on macOS, Linux, and Windows. Supports `--secret NAME`, `--map SRC=DEST`, `--unset VAR` (to override conflicting ambient env vars), `--all`, and live redaction of injected secret values from child `stdout`/`stderr` (`[REDACTED_SECRET]`).
+- **AES-256-GCM Encryption at Rest (Format v2):** Every secret value is encrypted individually using AES-256-GCM with a random 96-bit IV, 128-bit authentication tag, and per-secret AAD binding (`antigravity-secret-vault:v2:<NAME>`). Master key lives separately in `~/.config/antigravity-secret-vault/.master.key` (`0600`) or via `SECRET_VAULT_KEY`. Legacy v1 plaintext vaults auto-migrate transparently (`secret-vault-run --migrate`).
+- **Cross-Platform Safe Runner (`scripts/secret-vault-run.mjs`):** Pure Node.js (`>= 20`) wrapper that works on macOS, Linux, and Windows. Supports `--secret NAME`, `--map SRC=DEST`, `--unset VAR` (to override conflicting ambient env vars), `--all`, `--migrate`, and live redaction of injected secret values from child `stdout`/`stderr` (`[REDACTED_SECRET]`).
 - **Zero Runtime Dependencies:** Both the MCP server (`dist/server.mjs`) and the single-file MCP App UI (`dist/app.html`) are pre-bundled via `esbuild` and ready to run immediately after install.
 
 ---

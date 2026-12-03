@@ -1,7 +1,7 @@
 {
   "name": "antigravity-secret-vault",
-  "version": "0.2.0",
-  "description": "Zero-exposure secret manager plugin and MCP App for Google Antigravity",
+  "version": "0.3.0",
+  "description": "Zero-exposure secret manager plugin and MCP App for Google Antigravity (AES-256-GCM encrypted at rest)",
   "license": "MIT",
   "author": "g8d3 (https://github.com/g8d3)",
   "homepage": "https://github.com/g8d3/antigravity-secret-vault#readme",
@@ -20,7 +20,8 @@
   ],
   "type": "module",
   "scripts": {
-    "build": "node scripts/build.mjs"
+    "build": "node scripts/build.mjs",
+    "test": "node --test test/*.test.mjs"
   },
   "dependencies": {
     "@modelcontextprotocol/ext-apps": "^1.0.0",

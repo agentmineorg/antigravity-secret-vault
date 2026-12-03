@@ -21571,9 +21571,15 @@ import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
 var SECRET_NAME_RE = /^[A-Z][A-Z0-9_]{0,127}$/;
+var VAULT_VERSION = 2;
+var VAULT_CIPHER = "aes-256-gcm";
+var ENCRYPTED_PREFIX = "v2:aes-256-gcm:";
+var AAD_PREFIX = "antigravity-secret-vault:v2:";
 var POINTER_DIR = path.join(os.homedir(), ".config", "antigravity-secret-vault");
 var POINTER_FILE = path.join(POINTER_DIR, "active-vault-path");
 var DEFAULT_DATA_DIR = path.join(POINTER_DIR, "data");
+var PLUGIN_DATA_DIR = path.join(os.homedir(), ".gemini", "antigravity", "plugin_data", "secret-vault");
+var DEFAULT_MASTER_KEY_FILE = path.join(POINTER_DIR, ".master.key");
 function normalizeSecretName(raw) {
   return String(raw ?? "").trim().toUpperCase();
 }
@@ -21598,6 +21604,82 @@ function ensurePrivateDir(dirPath) {
   } catch {
   }
 }
+function isInsideDir(targetPath, parentDir) {
+  const rel = path.relative(path.resolve(parentDir), path.resolve(targetPath));
+  return rel === "" || !rel.startsWith("..") && !path.isAbsolute(rel);
+}
+function deriveKeyFromRawInput(raw) {
+  const trimmed = String(raw ?? "").trim();
+  if (/^[0-9a-fA-F]{64}$/.test(trimmed)) {
+    return Buffer.from(trimmed, "hex");
+  }
+  return Buffer.from(
+    crypto.hkdfSync(
+      "sha256",
+      Buffer.from(trimmed, "utf8"),
+      Buffer.from("antigravity-secret-vault:salt:v2", "utf8"),
+      Buffer.from("antigravity-secret-vault:master-key:v2", "utf8"),
+      32
+    )
+  );
+}
+function computeKeyId(keyBuf) {
+  return crypto.createHash("sha256").update(keyBuf).digest("hex").slice(0, 8);
+}
+function resolveKeyFilePath(vaultPath) {
+  const explicitKeyPath = process.env.SECRET_VAULT_KEY_PATH && process.env.SECRET_VAULT_KEY_PATH.trim();
+  if (explicitKeyPath) {
+    return path.resolve(explicitKeyPath);
+  }
+  const absVault = path.resolve(vaultPath);
+  if (isInsideDir(absVault, PLUGIN_DATA_DIR) || isInsideDir(absVault, POINTER_DIR)) {
+    return DEFAULT_MASTER_KEY_FILE;
+  }
+  return path.join(path.dirname(absVault), ".vault.key");
+}
+function loadOrCreateMasterKey(vaultPath, { createIfMissing = true } = {}) {
+  if (process.env.SECRET_VAULT_KEY && process.env.SECRET_VAULT_KEY.trim()) {
+    return deriveKeyFromRawInput(process.env.SECRET_VAULT_KEY);
+  }
+  const keyPath = resolveKeyFilePath(vaultPath);
+  if (fs.existsSync(keyPath)) {
+    const raw = fs.readFileSync(keyPath, "utf8").trim();
+    if (!raw) {
+      throw new Error(`Secret Vault key file is empty: ${keyPath}`);
+    }
+    return deriveKeyFromRawInput(raw);
+  }
+  if (!createIfMissing) {
+    throw new Error(
+      `Secret Vault master key not found at ${keyPath}. Set SECRET_VAULT_KEY or restore the key file.`
+    );
+  }
+  const keyDir = path.dirname(keyPath);
+  ensurePrivateDir(keyDir);
+  const keyBuf = crypto.randomBytes(32);
+  const tmpKeyPath = path.join(keyDir, `.key.${crypto.randomBytes(6).toString("hex")}.tmp`);
+  fs.writeFileSync(tmpKeyPath, `${keyBuf.toString("hex")}
+`, { mode: 384 });
+  try {
+    fs.chmodSync(tmpKeyPath, 384);
+  } catch {
+  }
+  fs.renameSync(tmpKeyPath, keyPath);
+  try {
+    fs.chmodSync(keyPath, 384);
+  } catch {
+  }
+  return keyBuf;
+}
+function encryptSecretValue(plaintext, name, keyBuf) {
+  const cleanName = validateSecretName(normalizeSecretName(name));
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv(VAULT_CIPHER, keyBuf, iv);
+  cipher.setAAD(Buffer.from(`${AAD_PREFIX}${cleanName}`, "utf8"));
+  const ct = Buffer.concat([cipher.update(String(plaintext), "utf8"), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return `${ENCRYPTED_PREFIX}${iv.toString("hex")}:${tag.toString("hex")}:${ct.toString("hex")}`;
+}
 function resolveVaultFile(dataDirArg) {
   const dir = dataDirArg && String(dataDirArg).trim() ? String(dataDirArg).trim() : DEFAULT_DATA_DIR;
   ensurePrivateDir(dir);
@@ -21613,15 +21695,22 @@ function resolveVaultFile(dataDirArg) {
 }
 function readRawVault(vaultPath) {
   if (!fs.existsSync(vaultPath)) {
-    return { version: 1, secrets: {} };
+    return { version: VAULT_VERSION, cipher: VAULT_CIPHER, keyId: null, secrets: {} };
   }
   const text = fs.readFileSync(vaultPath, "utf8");
-  if (!text.trim()) return { version: 1, secrets: {} };
+  if (!text.trim()) {
+    return { version: VAULT_VERSION, cipher: VAULT_CIPHER, keyId: null, secrets: {} };
+  }
   const parsed = JSON.parse(text);
   if (!parsed || typeof parsed !== "object" || typeof parsed.secrets !== "object") {
-    return { version: 1, secrets: {} };
+    return { version: VAULT_VERSION, cipher: VAULT_CIPHER, keyId: null, secrets: {} };
   }
-  return { version: 1, secrets: parsed.secrets };
+  return {
+    version: parsed.version || 1,
+    cipher: parsed.cipher || null,
+    keyId: parsed.keyId || null,
+    secrets: parsed.secrets
+  };
 }
 function writeRawVault(vaultPath, data) {
   const dir = path.dirname(vaultPath);
@@ -21638,33 +21727,104 @@ function writeRawVault(vaultPath, data) {
   } catch {
   }
 }
+function buildEncryptedEntry(name, cleanValue, description, updatedAt, keyBuf) {
+  return {
+    encrypted: encryptSecretValue(cleanValue, name, keyBuf),
+    masked: maskSecret(cleanValue),
+    length: cleanValue.length,
+    description: String(description ?? "").trim(),
+    updatedAt
+  };
+}
+function migrateVaultToEncrypted(vaultPath) {
+  if (!fs.existsSync(vaultPath)) {
+    return { migratedCount: 0, totalCount: 0, alreadyEncrypted: true, keyId: null };
+  }
+  const data = readRawVault(vaultPath);
+  const entries = Object.entries(data.secrets);
+  let migratedCount = 0;
+  let needsWrite = data.version !== VAULT_VERSION || data.cipher !== VAULT_CIPHER || !data.keyId;
+  const keyBuf = loadOrCreateMasterKey(vaultPath, { createIfMissing: true });
+  const keyId = computeKeyId(keyBuf);
+  const nextSecrets = {};
+  for (const [rawName, entry] of entries) {
+    if (!entry || typeof entry !== "object") continue;
+    if (entry.encrypted && !entry.value) {
+      nextSecrets[rawName] = entry;
+      continue;
+    }
+    if (entry.value) {
+      const cleanName = validateSecretName(normalizeSecretName(rawName));
+      const cleanVal = String(entry.value).trim();
+      if (cleanVal) {
+        nextSecrets[cleanName] = buildEncryptedEntry(
+          cleanName,
+          cleanVal,
+          entry.description || "",
+          entry.updatedAt || (/* @__PURE__ */ new Date()).toISOString(),
+          keyBuf
+        );
+        migratedCount += 1;
+        needsWrite = true;
+      }
+    }
+  }
+  if (needsWrite) {
+    writeRawVault(vaultPath, {
+      version: VAULT_VERSION,
+      cipher: VAULT_CIPHER,
+      keyId: data.keyId || keyId,
+      secrets: nextSecrets
+    });
+  }
+  return {
+    migratedCount,
+    totalCount: Object.keys(nextSecrets).length,
+    alreadyEncrypted: migratedCount === 0 && !needsWrite,
+    keyId: data.keyId || keyId
+  };
+}
+function extractEntryMetadata(name, entry) {
+  const hasEncrypted = Boolean(entry && typeof entry.encrypted === "string" && entry.encrypted.startsWith(ENCRYPTED_PREFIX));
+  const hasPlain = Boolean(entry && typeof entry.value === "string" && entry.value.length > 0);
+  if (!hasEncrypted && !hasPlain) return null;
+  return {
+    name,
+    description: entry.description || "",
+    masked: hasEncrypted ? entry.masked || "\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022" : maskSecret(entry.value),
+    length: hasEncrypted ? Number(entry.length || 0) : String(entry.value ?? "").length,
+    updatedAt: entry.updatedAt || null,
+    encrypted: hasEncrypted
+  };
+}
 var SecretVaultStore = class {
   constructor(dataDir2) {
     this.vaultPath = resolveVaultFile(dataDir2);
+    if (fs.existsSync(this.vaultPath)) {
+      try {
+        migrateVaultToEncrypted(this.vaultPath);
+      } catch {
+      }
+    }
   }
   listMetadata() {
     const data = readRawVault(this.vaultPath);
-    return Object.entries(data.secrets).map(([name, entry]) => ({
-      name,
-      description: entry.description || "",
-      masked: maskSecret(entry.value),
-      length: String(entry.value ?? "").length,
-      updatedAt: entry.updatedAt || null
-    })).sort((a, b) => a.name.localeCompare(b.name));
+    return Object.entries(data.secrets).map(([name, entry]) => extractEntryMetadata(name, entry)).filter(Boolean).sort((a, b) => a.name.localeCompare(b.name));
   }
   has(rawName) {
     const name = validateSecretName(normalizeSecretName(rawName));
     const data = readRawVault(this.vaultPath);
-    const entry = data.secrets[name];
-    if (!entry || !entry.value) {
-      return { exists: false, name, masked: null, description: "", updatedAt: null };
+    const meta = extractEntryMetadata(name, data.secrets[name]);
+    if (!meta) {
+      return { exists: false, name, masked: null, description: "", updatedAt: null, encrypted: false };
     }
     return {
       exists: true,
       name,
-      masked: maskSecret(entry.value),
-      description: entry.description || "",
-      updatedAt: entry.updatedAt || null
+      masked: meta.masked,
+      description: meta.description,
+      updatedAt: meta.updatedAt,
+      encrypted: meta.encrypted
     };
   }
   save(rawName, value, description = "") {
@@ -21673,20 +21833,45 @@ var SecretVaultStore = class {
     if (!cleanValue) {
       throw new Error("Secret value cannot be empty.");
     }
+    const keyBuf = loadOrCreateMasterKey(this.vaultPath, { createIfMissing: true });
+    const keyId = computeKeyId(keyBuf);
     const data = readRawVault(this.vaultPath);
+    if (data.keyId && data.keyId !== keyId) {
+      throw new Error(
+        `Secret Vault master key mismatch (expected keyId ${data.keyId}, got ${keyId}).`
+      );
+    }
+    const nextSecrets = {};
+    for (const [k, existing] of Object.entries(data.secrets)) {
+      if (!existing || typeof existing !== "object") continue;
+      if (existing.encrypted && !existing.value) {
+        nextSecrets[k] = existing;
+      } else if (existing.value) {
+        const cleanK = validateSecretName(normalizeSecretName(k));
+        nextSecrets[cleanK] = buildEncryptedEntry(
+          cleanK,
+          String(existing.value).trim(),
+          existing.description || "",
+          existing.updatedAt || (/* @__PURE__ */ new Date()).toISOString(),
+          keyBuf
+        );
+      }
+    }
     const updatedAt = (/* @__PURE__ */ new Date()).toISOString();
-    data.secrets[name] = {
-      value: cleanValue,
-      description: String(description ?? "").trim(),
-      updatedAt
-    };
-    writeRawVault(this.vaultPath, data);
+    nextSecrets[name] = buildEncryptedEntry(name, cleanValue, description, updatedAt, keyBuf);
+    writeRawVault(this.vaultPath, {
+      version: VAULT_VERSION,
+      cipher: VAULT_CIPHER,
+      keyId,
+      secrets: nextSecrets
+    });
     return {
       ok: true,
       name,
-      masked: maskSecret(cleanValue),
-      description: data.secrets[name].description,
-      updatedAt
+      masked: nextSecrets[name].masked,
+      description: nextSecrets[name].description,
+      updatedAt,
+      encrypted: true
     };
   }
   remove(rawName) {
@@ -21695,7 +21880,12 @@ var SecretVaultStore = class {
     const existed = Object.prototype.hasOwnProperty.call(data.secrets, name);
     if (existed) {
       delete data.secrets[name];
-      writeRawVault(this.vaultPath, data);
+      writeRawVault(this.vaultPath, {
+        version: data.version || VAULT_VERSION,
+        cipher: data.cipher || VAULT_CIPHER,
+        keyId: data.keyId || null,
+        secrets: data.secrets
+      });
     }
     return { ok: true, name, deleted: existed };
   }
@@ -21724,7 +21914,7 @@ var dataDir = parseDataDir(process.argv.slice(2));
 var store = new SecretVaultStore(dataDir);
 var server = new McpServer({
   name: "secret-vault",
-  version: "0.2.0"
+  version: "0.3.0"
 });
 server.registerResource(
   "secret-vault-app",
@@ -21787,7 +21977,7 @@ server.registerTool(
       request: {
         name: cleanName,
         label: args.label || (cleanName ? `Enter ${cleanName}` : "Add a secret"),
-        description: args.description || "Stored locally with 0600 permissions. Never sent to the model or saved in chat history.",
+        description: args.description || "Encrypted at rest with AES-256-GCM (0600). Never sent to the model or saved in chat history.",
         placeholder: args.placeholder || "Paste secret value\u2026",
         exists: Boolean(existing?.exists),
         masked: existing?.masked || null

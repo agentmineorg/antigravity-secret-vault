@@ -35,7 +35,7 @@ const store = new SecretVaultStore(dataDir);
 
 const server = new McpServer({
   name: 'secret-vault',
-  version: '0.2.0',
+  version: '0.3.0',
 });
 
 // 1. Register the single-file MCP App HTML resource
@@ -117,7 +117,7 @@ server.registerTool(
         label: args.label || (cleanName ? `Enter ${cleanName}` : 'Add a secret'),
         description:
           args.description ||
-          'Stored locally with 0600 permissions. Never sent to the model or saved in chat history.',
+          'Encrypted at rest with AES-256-GCM (0600). Never sent to the model or saved in chat history.',
         placeholder: args.placeholder || 'Paste secret value…',
         exists: Boolean(existing?.exists),
         masked: existing?.masked || null,
