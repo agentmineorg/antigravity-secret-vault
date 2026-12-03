@@ -2,12 +2,15 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import { normalizeHostList, suggestAllowedHosts } from './host-policy.mjs';
+import { buildOtpAuthUri, generateTotpSecret, verifyTotpCode } from './totp.mjs';
 
 export const SECRET_NAME_RE = /^[A-Z][A-Z0-9_]{0,127}$/;
 export const VAULT_VERSION = 2;
 export const VAULT_CIPHER = 'aes-256-gcm';
 const ENCRYPTED_PREFIX = 'v2:aes-256-gcm:';
 const AAD_PREFIX = 'antigravity-secret-vault:v2:';
+const TOTP_AAD_LABEL = '__TOTP_SECRET__';
 
 const POINTER_DIR = path.join(os.homedir(), '.config', 'antigravity-secret-vault');
 const POINTER_FILE = path.join(POINTER_DIR, 'active-vault-path');
@@ -126,39 +129,47 @@ export function loadOrCreateMasterKey(vaultPath, { createIfMissing = true } = {}
   return keyBuf;
 }
 
-export function encryptSecretValue(plaintext, name, keyBuf) {
-  const cleanName = validateSecretName(normalizeSecretName(name));
+function encryptPayloadWithAad(plaintext, aadLabel, keyBuf) {
   const iv = crypto.randomBytes(12);
   const cipher = crypto.createCipheriv(VAULT_CIPHER, keyBuf, iv);
-  cipher.setAAD(Buffer.from(`${AAD_PREFIX}${cleanName}`, 'utf8'));
+  cipher.setAAD(Buffer.from(`${AAD_PREFIX}${aadLabel}`, 'utf8'));
   const ct = Buffer.concat([cipher.update(String(plaintext), 'utf8'), cipher.final()]);
   const tag = cipher.getAuthTag();
   return `${ENCRYPTED_PREFIX}${iv.toString('hex')}:${tag.toString('hex')}:${ct.toString('hex')}`;
 }
 
-export function decryptSecretValue(encryptedPayload, name, keyBuf) {
-  const cleanName = validateSecretName(normalizeSecretName(name));
+function decryptPayloadWithAad(encryptedPayload, aadLabel, keyBuf) {
   const str = String(encryptedPayload ?? '');
   if (!str.startsWith(ENCRYPTED_PREFIX)) {
-    throw new Error(`Unsupported encrypted secret format for ${cleanName}.`);
+    throw new Error(`Unsupported encrypted payload format for ${aadLabel}.`);
   }
   const rest = str.slice(ENCRYPTED_PREFIX.length);
   const parts = rest.split(':');
   if (parts.length !== 3) {
-    throw new Error(`Malformed encrypted secret payload for ${cleanName}.`);
+    throw new Error(`Malformed encrypted payload for ${aadLabel}.`);
   }
   const [ivHex, tagHex, ctHex] = parts;
   const iv = Buffer.from(ivHex, 'hex');
   const tag = Buffer.from(tagHex, 'hex');
   const ct = Buffer.from(ctHex, 'hex');
   if (iv.length !== 12 || tag.length !== 16) {
-    throw new Error(`Invalid AES-256-GCM parameters for ${cleanName}.`);
+    throw new Error(`Invalid AES-256-GCM parameters for ${aadLabel}.`);
   }
   const decipher = crypto.createDecipheriv(VAULT_CIPHER, keyBuf, iv);
-  decipher.setAAD(Buffer.from(`${AAD_PREFIX}${cleanName}`, 'utf8'));
+  decipher.setAAD(Buffer.from(`${AAD_PREFIX}${aadLabel}`, 'utf8'));
   decipher.setAuthTag(tag);
   const pt = Buffer.concat([decipher.update(ct), decipher.final()]);
   return pt.toString('utf8');
+}
+
+export function encryptSecretValue(plaintext, name, keyBuf) {
+  const cleanName = validateSecretName(normalizeSecretName(name));
+  return encryptPayloadWithAad(plaintext, cleanName, keyBuf);
+}
+
+export function decryptSecretValue(encryptedPayload, name, keyBuf) {
+  const cleanName = validateSecretName(normalizeSecretName(name));
+  return decryptPayloadWithAad(encryptedPayload, cleanName, keyBuf);
 }
 
 export function resolveVaultFile(dataDirArg) {
@@ -193,20 +204,21 @@ export function discoverVaultFile(explicitDataDir) {
 
 function readRawVault(vaultPath) {
   if (!fs.existsSync(vaultPath)) {
-    return { version: VAULT_VERSION, cipher: VAULT_CIPHER, keyId: null, secrets: {} };
+    return { version: VAULT_VERSION, cipher: VAULT_CIPHER, keyId: null, security: {}, secrets: {} };
   }
   const text = fs.readFileSync(vaultPath, 'utf8');
   if (!text.trim()) {
-    return { version: VAULT_VERSION, cipher: VAULT_CIPHER, keyId: null, secrets: {} };
+    return { version: VAULT_VERSION, cipher: VAULT_CIPHER, keyId: null, security: {}, secrets: {} };
   }
   const parsed = JSON.parse(text);
   if (!parsed || typeof parsed !== 'object' || typeof parsed.secrets !== 'object') {
-    return { version: VAULT_VERSION, cipher: VAULT_CIPHER, keyId: null, secrets: {} };
+    return { version: VAULT_VERSION, cipher: VAULT_CIPHER, keyId: null, security: {}, secrets: {} };
   }
   return {
     version: parsed.version || 1,
     cipher: parsed.cipher || null,
     keyId: parsed.keyId || null,
+    security: parsed.security && typeof parsed.security === 'object' ? parsed.security : {},
     secrets: parsed.secrets,
   };
 }
@@ -214,8 +226,15 @@ function readRawVault(vaultPath) {
 function writeRawVault(vaultPath, data) {
   const dir = path.dirname(vaultPath);
   ensurePrivateDir(dir);
+  const payload = {
+    version: data.version || VAULT_VERSION,
+    cipher: data.cipher || VAULT_CIPHER,
+    keyId: data.keyId || null,
+    ...(data.security && Object.keys(data.security).length > 0 ? { security: data.security } : {}),
+    secrets: data.secrets || {},
+  };
   const tmpPath = path.join(dir, `.vault.${crypto.randomBytes(6).toString('hex')}.tmp`);
-  fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2) + '\n', { mode: 0o600 });
+  fs.writeFileSync(tmpPath, JSON.stringify(payload, null, 2) + '\n', { mode: 0o600 });
   try {
     fs.chmodSync(tmpPath, 0o600);
   } catch {
@@ -229,12 +248,14 @@ function writeRawVault(vaultPath, data) {
   }
 }
 
-function buildEncryptedEntry(name, cleanValue, description, updatedAt, keyBuf) {
+function buildEncryptedEntry(name, cleanValue, description, updatedAt, keyBuf, allowedHosts = []) {
+  const normalizedHosts = normalizeHostList(allowedHosts);
   return {
     encrypted: encryptSecretValue(cleanValue, name, keyBuf),
     masked: maskSecret(cleanValue),
     length: cleanValue.length,
     description: String(description ?? '').trim(),
+    allowedHosts: normalizedHosts,
     updatedAt,
   };
 }
@@ -271,7 +292,8 @@ export function migrateVaultToEncrypted(vaultPath) {
           cleanVal,
           entry.description || '',
           entry.updatedAt || new Date().toISOString(),
-          keyBuf
+          keyBuf,
+          entry.allowedHosts || []
         );
         migratedCount += 1;
         needsWrite = true;
@@ -284,6 +306,7 @@ export function migrateVaultToEncrypted(vaultPath) {
       version: VAULT_VERSION,
       cipher: VAULT_CIPHER,
       keyId: data.keyId || keyId,
+      security: data.security || {},
       secrets: nextSecrets,
     });
   }
@@ -300,11 +323,14 @@ function extractEntryMetadata(name, entry) {
   const hasEncrypted = Boolean(entry && typeof entry.encrypted === 'string' && entry.encrypted.startsWith(ENCRYPTED_PREFIX));
   const hasPlain = Boolean(entry && typeof entry.value === 'string' && entry.value.length > 0);
   if (!hasEncrypted && !hasPlain) return null;
+  const allowedHosts = Array.isArray(entry.allowedHosts) ? entry.allowedHosts : [];
   return {
     name,
     description: entry.description || '',
     masked: hasEncrypted ? (entry.masked || '••••••••') : maskSecret(entry.value),
     length: hasEncrypted ? Number(entry.length || 0) : String(entry.value ?? '').length,
+    allowedHosts,
+    suggestedHosts: suggestAllowedHosts(name),
     updatedAt: entry.updatedAt || null,
     encrypted: hasEncrypted,
   };
@@ -335,23 +361,164 @@ export class SecretVaultStore {
     const data = readRawVault(this.vaultPath);
     const meta = extractEntryMetadata(name, data.secrets[name]);
     if (!meta) {
-      return { exists: false, name, masked: null, description: '', updatedAt: null, encrypted: false };
+      return {
+        exists: false,
+        name,
+        masked: null,
+        description: '',
+        allowedHosts: [],
+        suggestedHosts: suggestAllowedHosts(name),
+        updatedAt: null,
+        encrypted: false,
+      };
     }
     return {
       exists: true,
       name,
       masked: meta.masked,
       description: meta.description,
+      allowedHosts: meta.allowedHosts,
+      suggestedHosts: meta.suggestedHosts,
       updatedAt: meta.updatedAt,
       encrypted: meta.encrypted,
     };
   }
 
-  save(rawName, value, description = '') {
+  getTotpStatus() {
+    const data = readRawVault(this.vaultPath);
+    const totp = data.security?.totp;
+    return {
+      enabled: Boolean(totp?.enabled && totp?.encryptedSecret),
+      updatedAt: totp?.updatedAt || null,
+    };
+  }
+
+  createTotpSetup(account = 'VaultAdmin') {
+    const secretBase32 = generateTotpSecret();
+    const otpauthUri = buildOtpAuthUri({ secret: secretBase32, account });
+    return { secretBase32, otpauthUri };
+  }
+
+  enableTotp(secretBase32, verificationCode, { timestampMs = Date.now() } = {}) {
+    const cleanSecret = String(secretBase32 ?? '').trim().toUpperCase().replace(/\s+/g, '');
+    if (!cleanSecret) {
+      throw new Error('TOTP setup secret is required.');
+    }
+    const check = verifyTotpCode(cleanSecret, verificationCode, { timestampMs, lastUsedStep: -1 });
+    if (!check.valid) {
+      throw new Error('Invalid 6-digit 2FA verification code. Check your authenticator clock and try again.');
+    }
+
+    const keyBuf = loadOrCreateMasterKey(this.vaultPath, { createIfMissing: true });
+    const keyId = computeKeyId(keyBuf);
+    const data = readRawVault(this.vaultPath);
+    if (data.keyId && data.keyId !== keyId) {
+      throw new Error(`Secret Vault master key mismatch (expected keyId ${data.keyId}, got ${keyId}).`);
+    }
+
+    const updatedAt = new Date().toISOString();
+    const nextSecurity = {
+      ...(data.security || {}),
+      totp: {
+        enabled: true,
+        encryptedSecret: encryptPayloadWithAad(cleanSecret, TOTP_AAD_LABEL, keyBuf),
+        lastUsedStep: check.matchedStep,
+        updatedAt,
+      },
+    };
+
+    writeRawVault(this.vaultPath, {
+      version: VAULT_VERSION,
+      cipher: VAULT_CIPHER,
+      keyId: data.keyId || keyId,
+      security: nextSecurity,
+      secrets: data.secrets,
+    });
+
+    return { ok: true, enabled: true, updatedAt };
+  }
+
+  verifyTotp(code, { timestampMs = Date.now() } = {}) {
+    const data = readRawVault(this.vaultPath);
+    const totp = data.security?.totp;
+    if (!totp?.enabled || !totp?.encryptedSecret) {
+      return { valid: true, enabled: false, reason: 'totp_not_enabled' };
+    }
+    const keyBuf = loadOrCreateMasterKey(this.vaultPath, { createIfMissing: false });
+    if (data.keyId && data.keyId !== computeKeyId(keyBuf)) {
+      throw new Error(
+        `Secret Vault master key mismatch (expected keyId ${data.keyId}, got ${computeKeyId(keyBuf)}).`
+      );
+    }
+    const secretBase32 = decryptPayloadWithAad(totp.encryptedSecret, TOTP_AAD_LABEL, keyBuf);
+    const check = verifyTotpCode(secretBase32, code, {
+      timestampMs,
+      lastUsedStep: Number.isInteger(totp.lastUsedStep) ? totp.lastUsedStep : -1,
+    });
+    if (!check.valid) {
+      return { valid: false, enabled: true, reason: check.reason };
+    }
+
+    // Persist monotonic lastUsedStep for strict replay protection.
+    const nextSecurity = {
+      ...(data.security || {}),
+      totp: {
+        ...totp,
+        lastUsedStep: check.matchedStep,
+      },
+    };
+    writeRawVault(this.vaultPath, {
+      version: data.version || VAULT_VERSION,
+      cipher: data.cipher || VAULT_CIPHER,
+      keyId: data.keyId || null,
+      security: nextSecurity,
+      secrets: data.secrets,
+    });
+    return { valid: true, enabled: true, matchedStep: check.matchedStep, reason: 'ok' };
+  }
+
+  requireTotpIfEnabled(code, { timestampMs = Date.now() } = {}) {
+    const status = this.getTotpStatus();
+    if (!status.enabled) return { verified: true, enabled: false };
+    if (!code || !String(code).trim()) {
+      throw new Error('2FA verification code required. Enter your 6-digit authenticator code.');
+    }
+    const res = this.verifyTotp(code, { timestampMs });
+    if (!res.valid) {
+      if (res.reason === 'replayed') {
+        throw new Error('That 2FA code was already used. Wait for the next 6-digit code.');
+      }
+      throw new Error('Invalid 6-digit 2FA code.');
+    }
+    return { verified: true, enabled: true };
+  }
+
+  disableTotp(code, { timestampMs = Date.now() } = {}) {
+    const status = this.getTotpStatus();
+    if (!status.enabled) return { ok: true, enabled: false };
+    this.requireTotpIfEnabled(code, { timestampMs });
+    const data = readRawVault(this.vaultPath);
+    const nextSecurity = { ...(data.security || {}) };
+    delete nextSecurity.totp;
+    writeRawVault(this.vaultPath, {
+      version: data.version || VAULT_VERSION,
+      cipher: data.cipher || VAULT_CIPHER,
+      keyId: data.keyId || null,
+      security: nextSecurity,
+      secrets: data.secrets,
+    });
+    return { ok: true, enabled: false };
+  }
+
+  save(rawName, value, description = '', options = {}) {
     const name = validateSecretName(normalizeSecretName(rawName));
     const cleanValue = String(value ?? '').trim();
     if (!cleanValue) {
       throw new Error('Secret value cannot be empty.');
+    }
+
+    if (options.requireTotp !== false) {
+      this.requireTotpIfEnabled(options.totpCode);
     }
 
     const keyBuf = loadOrCreateMasterKey(this.vaultPath, { createIfMissing: true });
@@ -376,18 +543,28 @@ export class SecretVaultStore {
           String(existing.value).trim(),
           existing.description || '',
           existing.updatedAt || new Date().toISOString(),
-          keyBuf
+          keyBuf,
+          existing.allowedHosts || []
         );
       }
     }
 
+    const prevEntry = nextSecrets[name];
+    const allowedHosts =
+      options.allowedHosts !== undefined
+        ? normalizeHostList(options.allowedHosts)
+        : Array.isArray(prevEntry?.allowedHosts)
+          ? prevEntry.allowedHosts
+          : [];
+
     const updatedAt = new Date().toISOString();
-    nextSecrets[name] = buildEncryptedEntry(name, cleanValue, description, updatedAt, keyBuf);
+    nextSecrets[name] = buildEncryptedEntry(name, cleanValue, description, updatedAt, keyBuf, allowedHosts);
 
     writeRawVault(this.vaultPath, {
       version: VAULT_VERSION,
       cipher: VAULT_CIPHER,
       keyId,
+      security: data.security || {},
       secrets: nextSecrets,
     });
 
@@ -396,13 +573,55 @@ export class SecretVaultStore {
       name,
       masked: nextSecrets[name].masked,
       description: nextSecrets[name].description,
+      allowedHosts: nextSecrets[name].allowedHosts,
       updatedAt,
       encrypted: true,
     };
   }
 
-  remove(rawName) {
+  updatePolicy(rawName, { allowedHosts, description, totpCode, requireTotp = true } = {}) {
     const name = validateSecretName(normalizeSecretName(rawName));
+    if (requireTotp) {
+      this.requireTotpIfEnabled(totpCode);
+    }
+    const data = readRawVault(this.vaultPath);
+    const existing = data.secrets[name];
+    if (!existing) {
+      throw new Error(`Secret ${name} not found in Secret Vault.`);
+    }
+    const nextHosts =
+      allowedHosts !== undefined ? normalizeHostList(allowedHosts) : existing.allowedHosts || [];
+    const nextDesc =
+      description !== undefined ? String(description ?? '').trim() : existing.description || '';
+    const updatedAt = new Date().toISOString();
+    data.secrets[name] = {
+      ...existing,
+      allowedHosts: nextHosts,
+      description: nextDesc,
+      updatedAt,
+    };
+    writeRawVault(this.vaultPath, {
+      version: data.version || VAULT_VERSION,
+      cipher: data.cipher || VAULT_CIPHER,
+      keyId: data.keyId || null,
+      security: data.security || {},
+      secrets: data.secrets,
+    });
+    return {
+      ok: true,
+      name,
+      masked: existing.masked || '••••••••',
+      description: nextDesc,
+      allowedHosts: nextHosts,
+      updatedAt,
+    };
+  }
+
+  remove(rawName, { totpCode, requireTotp = true } = {}) {
+    const name = validateSecretName(normalizeSecretName(rawName));
+    if (requireTotp) {
+      this.requireTotpIfEnabled(totpCode);
+    }
     const data = readRawVault(this.vaultPath);
     const existed = Object.prototype.hasOwnProperty.call(data.secrets, name);
     if (existed) {
@@ -411,6 +630,7 @@ export class SecretVaultStore {
         version: data.version || VAULT_VERSION,
         cipher: data.cipher || VAULT_CIPHER,
         keyId: data.keyId || null,
+        security: data.security || {},
         secrets: data.secrets,
       });
     }
@@ -418,7 +638,7 @@ export class SecretVaultStore {
   }
 }
 
-export function loadSecretsForExec(vaultPath, names) {
+export function loadSecretsWithPolicy(vaultPath, names) {
   const data = readRawVault(vaultPath);
   const result = {};
   const missing = [];
@@ -431,6 +651,7 @@ export function loadSecretsForExec(vaultPath, names) {
       missing.push(name);
       continue;
     }
+    let value = null;
     if (entry.encrypted) {
       if (!keyBuf) {
         keyBuf = loadOrCreateMasterKey(vaultPath, { createIfMissing: false });
@@ -440,15 +661,32 @@ export function loadSecretsForExec(vaultPath, names) {
           );
         }
       }
-      result[name] = decryptSecretValue(entry.encrypted, name, keyBuf);
+      value = decryptSecretValue(entry.encrypted, name, keyBuf);
     } else if (entry.value) {
-      result[name] = entry.value;
+      value = entry.value;
     } else {
       missing.push(name);
+      continue;
     }
+    result[name] = {
+      name,
+      value,
+      masked: entry.masked || maskSecret(value),
+      description: entry.description || '',
+      allowedHosts: Array.isArray(entry.allowedHosts) ? entry.allowedHosts : [],
+    };
   }
   if (missing.length > 0) {
     throw new Error(`Missing secret(s) in Secret Vault: ${missing.join(', ')}`);
+  }
+  return result;
+}
+
+export function loadSecretsForExec(vaultPath, names) {
+  const loaded = loadSecretsWithPolicy(vaultPath, names);
+  const result = {};
+  for (const [k, v] of Object.entries(loaded)) {
+    result[k] = v.value;
   }
   return result;
 }

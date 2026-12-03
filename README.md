@@ -1,117 +1,109 @@
 # Secret Vault for Google Antigravity
 
-A **zero-exposure secret manager plugin and MCP App** (`SEP-1865`) for **Google Antigravity** (App, CLI, and IDE).
+A **zero-exposure secret manager, deterministic host-pinned HTTPS proxy, and MCP App** (`SEP-1865`) for **Google Antigravity** (App, CLI, and IDE).
 
-Instead of asking users to paste API keys into chat transcripts or context-switch to hand-edit `.env` files, agents call `request_secret(...)` to render a native, theme-aware **masked password card directly inline in the conversation** — plus a full **Secret Vault** manager in the side pane and left sidebar.
+Instead of pasting API keys into chat, storing plaintext `.env` files, or handing raw credentials to AI agent subprocesses, **Secret Vault** keeps raw secrets encrypted at rest and swaps opaque **placeholder tokens (`sv_tok_...`)** onto the wire **only** when outbound requests target human-approved destination hosts.
 
 ---
 
-## Why This Exists
-
-Secret handling is a foundational primitive for real-world agentic workflows.
-
-Antigravity already supports OAuth sign-in and static `mcpServers.<server>.variables` during plugin setup, **but three common workflows still lack a built-in zero-exposure secret prompt:**
-
-1. **CLI & skill-based workflows** (such as running scripts with `GEMINI_API_KEY`, `STRIPE_API_KEY`, `OPENAI_API_KEY`, `YOUTUBE_REFRESH_TOKEN`, or custom APIs) that aren't tied to a single plugin's MCP `variables`.
-2. **Dynamic, mid-conversation secret requests** when an agent discovers halfway through a task that a new credential or paid-tier key is needed.
-3. **Subprocess secret injection with output redaction** so raw values never enter the chat transcript, model context, or accidental `stdout`/`stderr` logs.
-
-**Secret Vault** fills that gap natively using Antigravity's own **MCP Apps** (`SEP-1865` + `_meta.ui.visibility: ["app"]`):
+## Architecture (v0.4.0)
 
 ```text
-Agent calls request_secret("GEMINI_API_KEY")
+Agent calls request_secret("OPENAI_API_KEY", suggested_hosts=["api.openai.com"])
         │
         ▼
-Antigravity renders isolated MCP App card (type="password") inline in chat
+Antigravity renders isolated MCP App card (type="password" + Allowed Hosts)
+        │  app-only tool (visibility: ["app"] — hidden from the model)
+        ▼
+AES-256-GCM encrypted vault.json (0600) + optional replay-protected 2FA (TOTP)
         │
-        ▼  app.callServerTool("vault_save_secret")  [visibility: ["app"] — hidden from model]
-Local MCP server writes ${PLUGIN_DATA}/vault.json (AES-256-GCM encrypted at rest, atomic write, 0700 dir / 0600 file)
+        ▼
+Agent runs: secret-vault-run --proxy --secret OPENAI_API_KEY -- python3 app.py
         │
-        ▼  app.sendMessage("I securely saved GEMINI_API_KEY (AIza••••1234)...")
-Agent runs commands via `node .../scripts/secret-vault-run.mjs --secret GEMINI_API_KEY -- <cmd>`
-(injects env var directly into child process + redacts accidental stdout/stderr leaks)
+        ├── Child process env ONLY sees:
+        │     OPENAI_API_KEY="sv_tok_9f8a2c..."   (FAKE placeholder)
+        │     HTTPS_PROXY="http://127.0.0.1:..."
+        │     SSL_CERT_FILE / NODE_EXTRA_CA_CERTS
+        │
+        ▼
+Deterministic Local HTTPS MITM Proxy (ephemeral OR OS-isolated secret-vaultd)
+        ├── Target host ∈ allowed_hosts ("api.openai.com") & lease active?
+        │     YES ──► Swap sv_tok_... → real secret on the wire + scrub response ✅
+        └── Prompt-injected exfiltration (e.g. curl https://attacker.com)?
+              NO  ──► Blocked with HTTP 403 + BLOCKED_EXFIL audit event ❌
+                      Raw secret NEVER leaves the proxy.
 ```
 
 ---
 
 ## Key Features
 
-- **Inline Masked Secret Card (`request_secret`):** Agent-triggered password prompt right inside the conversation, with Show/Hide toggle and a single primary **Save & Continue** action.
-- **Side Pane & Sidebar Vault Manager (`open_secret_vault`):** Registered as both `aux_pane` (`+` menu) and `global` (left sidebar) entrypoints so users can add, rotate, or delete secrets anytime.
+- **Inline Masked Secret Card (`request_secret`):** Agent-triggered password + `allowed_hosts` approval card right inside the conversation, with Show/Hide toggle and **Save & Continue**.
+- **Deterministic HTTPS MITM Proxy (`--proxy`):**
+  - Child processes **never receive raw secret values** — only short-lived opaque placeholders (`sv_tok_...`).
+  - Strict **destination host pinning** (`api.openai.com`, `*.googleapis.com`, deny-by-default; rejects overly broad wildcards like `*` or `*.com`).
+  - **Blocks prompt-injected exfiltration** (`403 Forbidden` + live `BLOCKED_EXFIL` audit log) and scrubs any echoed secret from upstream responses.
+  - Works **zero-setup** (ephemeral per-command proxy) OR against a persistent **`secret-vault-daemon`**.
+- **Revocable Capability Leases & Kill Switch:**
+  - Short-lived TTL leases (`--ttl 900`), automatically revoked when commands exit or instantly revocable from the Vault Manager **Proxy & Leases** tab (**Revoke** / **Revoke All**).
+- **Replay-Protected 2FA (TOTP, RFC 6238):**
+  - Zero-dependency authenticator support (Google Authenticator, 1Password, Aegis, Bitwarden).
+  - Single-use 6-digit codes with monotonic time-step tracking protect secret saves, `allowed_hosts` edits, and deletes.
+- **Single-Computer OS Isolation (`scripts/install-hardened-daemon.sh`):**
+  - Installs `secret-vaultd` under a dedicated unprivileged Linux `systemd` user owning `/var/lib/secret-vault` (`0700`).
+  - Agents running under your normal user (without passwordless `sudo`) get `Permission denied` on `vault.json` and can only use credentials through the deterministic proxy.
+- **AES-256-GCM Encryption at Rest (Format v2):**
+  - Per-secret 96-bit IV, 128-bit auth tag, and per-secret AAD binding (`antigravity-secret-vault:v2:<NAME>`). Legacy v1 plaintext vaults auto-migrate transparently (`secret-vault-run --migrate`).
 - **True Zero-Exposure to the Model:**
-  - `vault_save_secret`, `vault_delete_secret`, and `vault_list_secrets` declare `_meta.ui.visibility = ["app"]` — only the isolated MCP App iframe can invoke them.
-  - Model-visible tools (`list_secrets`, `has_secret`) return only secret names, descriptions, timestamps, and masked previews (`AIza••••1234`).
-  - Bundled security rule (`rules/AGENTS.md`) instructs the agent never to ask for raw keys in chat or read `vault.json`.
-- **AES-256-GCM Encryption at Rest (Format v2):** Every secret value is encrypted individually using AES-256-GCM with a random 96-bit IV, 128-bit authentication tag, and per-secret AAD binding (`antigravity-secret-vault:v2:<NAME>`). Master key lives separately in `~/.config/antigravity-secret-vault/.master.key` (`0600`) or via `SECRET_VAULT_KEY`. Legacy v1 plaintext vaults auto-migrate transparently (`secret-vault-run --migrate`).
-- **Cross-Platform Safe Runner (`scripts/secret-vault-run.mjs`):** Pure Node.js (`>= 20`) wrapper that works on macOS, Linux, and Windows. Supports `--secret NAME`, `--map SRC=DEST`, `--unset VAR` (to override conflicting ambient env vars), `--all`, `--migrate`, and live redaction of injected secret values from child `stdout`/`stderr` (`[REDACTED_SECRET]`).
-- **Zero Runtime Dependencies:** Both the MCP server (`dist/server.mjs`) and the single-file MCP App UI (`dist/app.html`) are pre-bundled via `esbuild` and ready to run immediately after install.
+  - All mutating tools (`vault_save_secret`, `vault_update_policy`, `vault_delete_secret`, `vault_totp_*`, `vault_revoke_*`) declare `_meta.ui.visibility = ["app"]` — only the isolated MCP App iframe can invoke them.
+  - Model-visible tools (`list_secrets`, `has_secret`) return only names, masked previews (`sk-p••••1234`), and `allowedHosts`.
 
 ---
 
 ## Quick Install
 
-### Option 1: Install directly with the Antigravity CLI (Recommended)
-
 ```bash
 agy plugin install https://github.com/g8d3/antigravity-secret-vault
 ```
 
-### Option 2: Install from a Release Tarball
-
-Download `antigravity-secret-vault-0.2.0.tar.gz` from [Releases](https://github.com/g8d3/antigravity-secret-vault/releases) and extract it into Antigravity's global plugins folder:
-
-```bash
-mkdir -p ~/.gemini/config/plugins
-tar -xzf antigravity-secret-vault-0.2.0.tar.gz -C ~/.gemini/config/plugins
-```
-
-Antigravity discovers `~/.gemini/config/plugins/secret-vault/` automatically — no restart required.
-
 ---
 
-## MCP Tools Included
+## Usage Examples
 
-| Tool | Visibility | Purpose |
-| --- | --- | --- |
-| `request_secret` | Model + UI | Opens an inline masked password input card in the conversation for a specific secret name. |
-| `open_secret_vault` | Model + UI (`aux_pane`, `global`) | Opens the full Secret Vault manager UI to view, add, rotate, or delete secrets. |
-| `list_secrets` | Model | Lists stored secret names, descriptions, timestamps, and masked previews (never raw values). |
-| `has_secret` | Model | Checks whether a named secret exists and returns its masked preview. |
-| `vault_save_secret` | **App-only** (`["app"]`) | Saves/updates a secret directly from the isolated MCP App iframe to disk (`0600`). |
-| `vault_delete_secret` | **App-only** (`["app"]`) | Deletes a secret directly from the isolated MCP App iframe. |
-| `vault_list_secrets` | **App-only** (`["app"]`) | Refreshes masked secret metadata inside the UI. |
-
----
-
-## Usage Example
-
-Ask Antigravity:
-
-> *"Ask me securely for my `GEMINI_API_KEY` using Secret Vault, then run my script."*
-
-1. The agent calls `has_secret("GEMINI_API_KEY")`.
-2. If missing, the agent calls `request_secret(...)`, rendering the masked password card inline.
-3. You paste the key into the card and click **Save & Continue**.
-4. The agent receives only `GEMINI_API_KEY (AIza••••1234)` and runs:
+### 1. Deterministic Proxy Mode (Recommended for API Keys)
 
 ```bash
 node ~/.gemini/config/plugins/secret-vault/scripts/secret-vault-run.mjs \
-  --secret GEMINI_API_KEY \
-  --unset GOOGLE_API_KEY \
+  --proxy \
+  --secret OPENAI_API_KEY \
   -- python3 generate.py
 ```
 
----
+Optional flags:
+- `--ttl 300`: expire capability lease after 5 minutes.
+- `--host api.openai.com`: narrow allowed hosts further for this single command (cannot widen vault policy).
+- `--daemon-url http://127.0.0.1:48124`: connect to a persistent `secret-vault-daemon` (auto-discovered from `/run/secret-vaultd/daemon.json` if running).
+- `--passthrough-dummy`: forward the dummy placeholder untouched instead of returning HTTP `403` on unauthorized hosts.
 
-## Security Model & Future Direction
+### 2. Single-Computer Hardened Daemon Mode (Linux `systemd`)
 
-- **What this plugin guarantees today:**
-  - Secrets are never typed into chat history or passed into LLM context windows.
-  - Only the sandboxed MCP App iframe can call write/delete tools (`visibility: ["app"]`).
-  - Secrets are persisted atomically on disk with POSIX `0600` file permissions inside a `0700` directory.
-  - Subprocess output streams (`stdout` / `stderr`) are scanned and redacted if a child process echoes an injected secret.
-- **Why we'd love to see native support in Antigravity:**
-  - A first-party Antigravity secret vault backed by the OS keychain (macOS Keychain, Linux Secret Service / libsecret, Windows Credential Manager) and enforced at the host/sandbox boundary would give every Antigravity user and skill zero-exposure secret management out of the box. This plugin serves both as a ready-to-use solution today and as a working reference design built on Antigravity's MCP Apps spec.
+Isolate `vault.json` and `.master.key` under a dedicated OS user (`secret-vaultd`) so AI agents running under your user cannot read secrets from disk:
+
+```bash
+sudo ./scripts/install-hardened-daemon.sh
+```
+
+Then verify your Linux password and remove `NOPASSWD` from `sudoers` (see the script's post-install checklist).
+
+### 3. Direct Injection Mode (Non-HTTP Protocols)
+
+For tools that don't use HTTP(S) proxies (e.g. Postgres, SSH), omit `--proxy`:
+
+```bash
+node ~/.gemini/config/plugins/secret-vault/scripts/secret-vault-run.mjs \
+  --secret DATABASE_URL \
+  -- psql
+```
 
 ---
 
@@ -120,11 +112,10 @@ node ~/.gemini/config/plugins/secret-vault/scripts/secret-vault-run.mjs \
 ```bash
 npm install
 npm run build
+npm test
 agy plugin validate . --strict
 ./scripts/package.sh
 ```
-
----
 
 ## License
 

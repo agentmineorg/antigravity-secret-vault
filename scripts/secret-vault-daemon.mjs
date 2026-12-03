@@ -1,0 +1,1944 @@
+#!/usr/bin/env node
+
+// src/daemon-entry.mjs
+import fs4 from "node:fs";
+import os3 from "node:os";
+import path4 from "node:path";
+
+// src/proxy-daemon.mjs
+import crypto4 from "node:crypto";
+import fs3 from "node:fs";
+import http from "node:http";
+import https from "node:https";
+import path3 from "node:path";
+import tls from "node:tls";
+
+// src/ca.mjs
+import crypto3 from "node:crypto";
+import { execFileSync } from "node:child_process";
+import fs2 from "node:fs";
+import net from "node:net";
+import os2 from "node:os";
+import path2 from "node:path";
+
+// src/vault-store.mjs
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import crypto2 from "node:crypto";
+
+// src/host-policy.mjs
+var EXACT_HOST_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$/;
+var IPV4_RE = /^(?:\d{1,3}\.){3}\d{1,3}$/;
+var KNOWN_PROVIDER_HOSTS = Object.freeze({
+  OPENAI_API_KEY: ["api.openai.com"],
+  OPENAI_KEY: ["api.openai.com"],
+  GEMINI_API_KEY: ["generativelanguage.googleapis.com"],
+  GOOGLE_API_KEY: ["generativelanguage.googleapis.com"],
+  ANTHROPIC_API_KEY: ["api.anthropic.com"],
+  CLAUDE_API_KEY: ["api.anthropic.com"],
+  CLOUDFLARE_API_TOKEN: ["api.cloudflare.com"],
+  CLOUDFLARE_API_KEY: ["api.cloudflare.com"],
+  CLOUDFLARE_FOCALIS_API_KEY: ["api.cloudflare.com"],
+  CF_API_TOKEN: ["api.cloudflare.com"],
+  GITHUB_TOKEN: ["api.github.com", "uploads.github.com"],
+  GH_TOKEN: ["api.github.com", "uploads.github.com"],
+  STRIPE_API_KEY: ["api.stripe.com"],
+  STRIPE_SECRET_KEY: ["api.stripe.com"],
+  ELEVENLABS_API_KEY: ["api.elevenlabs.io"],
+  FAL_KEY: ["fal.run", "queue.fal.run", "*.fal.run"],
+  FAL_API_KEY: ["fal.run", "queue.fal.run", "*.fal.run"],
+  REPLICATE_API_TOKEN: ["api.replicate.com"],
+  GROQ_API_KEY: ["api.groq.com"],
+  OPENROUTER_API_KEY: ["openrouter.ai"],
+  RESEND_API_KEY: ["api.resend.com"],
+  XAI_API_KEY: ["api.x.ai"],
+  PERPLEXITY_API_KEY: ["api.perplexity.ai"],
+  SLACK_BOT_TOKEN: ["slack.com", "*.slack.com"],
+  SLACK_TOKEN: ["slack.com", "*.slack.com"],
+  NOTION_API_KEY: ["api.notion.com"],
+  NOTION_TOKEN: ["api.notion.com"],
+  VERCEL_TOKEN: ["api.vercel.com"],
+  NETLIFY_AUTH_TOKEN: ["api.netlify.com"],
+  TELEGRAM_BOT_TOKEN: ["api.telegram.org"],
+  DISCORD_BOT_TOKEN: ["discord.com"],
+  HF_TOKEN: ["huggingface.co", "*.huggingface.co"],
+  HUGGINGFACE_TOKEN: ["huggingface.co", "*.huggingface.co"],
+  SUPABASE_SERVICE_ROLE_KEY: ["*.supabase.co"],
+  SUPABASE_ANON_KEY: ["*.supabase.co"]
+});
+function suggestAllowedHosts(secretName) {
+  const key = String(secretName ?? "").trim().toUpperCase();
+  if (!key) return [];
+  if (KNOWN_PROVIDER_HOSTS[key]) {
+    return [...KNOWN_PROVIDER_HOSTS[key]];
+  }
+  if (key.includes("OPENAI")) return ["api.openai.com"];
+  if (key.includes("ANTHROPIC") || key.includes("CLAUDE")) return ["api.anthropic.com"];
+  if (key.includes("GEMINI")) return ["generativelanguage.googleapis.com"];
+  if (key.includes("CLOUDFLARE")) return ["api.cloudflare.com"];
+  if (key.includes("GITHUB")) return ["api.github.com"];
+  if (key.includes("STRIPE")) return ["api.stripe.com"];
+  if (key.includes("SUPABASE")) return ["*.supabase.co"];
+  if (key.includes("ELEVENLABS")) return ["api.elevenlabs.io"];
+  if (key.includes("OPENROUTER")) return ["openrouter.ai"];
+  if (key.includes("RESEND")) return ["api.resend.com"];
+  if (key.includes("VERCEL")) return ["api.vercel.com"];
+  if (key.includes("NETLIFY")) return ["api.netlify.com"];
+  return [];
+}
+function normalizeHostPattern(raw) {
+  let s = String(raw ?? "").trim().toLowerCase();
+  if (!s) return null;
+  if (/\s|@/.test(s)) {
+    throw new Error(`Invalid allowed host pattern "${raw}".`);
+  }
+  if (s.startsWith("https://") || s.startsWith("http://")) {
+    try {
+      const u = new URL(s);
+      s = u.hostname.toLowerCase();
+    } catch {
+      throw new Error(`Invalid allowed host URL "${raw}".`);
+    }
+  } else {
+    s = s.split("/")[0];
+    if (s.startsWith("[") && s.includes("]")) {
+      s = s.slice(1, s.indexOf("]"));
+    } else if (s.includes(":")) {
+      s = s.split(":")[0];
+    }
+  }
+  s = s.replace(/\.$/, "");
+  if (!s) return null;
+  if (s.startsWith("*.")) {
+    const suffix = s.slice(2);
+    if (!suffix.includes(".") || !EXACT_HOST_RE.test(suffix) || IPV4_RE.test(suffix)) {
+      throw new Error(
+        `Wildcard host "${raw}" is too broad or invalid. Use at least two labels like "*.openai.com".`
+      );
+    }
+    return `*.${suffix}`;
+  }
+  if (s.includes("*")) {
+    throw new Error(`Invalid wildcard syntax in "${raw}". Only leading "*." is supported.`);
+  }
+  if (s === "::1") return "::1";
+  if (IPV4_RE.test(s)) {
+    const octets = s.split(".").map(Number);
+    if (octets.some((n) => Number.isNaN(n) || n < 0 || n > 255)) {
+      throw new Error(`Invalid IPv4 host "${raw}".`);
+    }
+    return s;
+  }
+  if (!EXACT_HOST_RE.test(s)) {
+    throw new Error(`Invalid host pattern "${raw}".`);
+  }
+  return s;
+}
+function normalizeHostList(input) {
+  if (input === void 0 || input === null) return [];
+  const rawItems = Array.isArray(input) ? input : String(input).split(/[\n,;]+/).map((x) => x.trim());
+  const seen = /* @__PURE__ */ new Set();
+  const result = [];
+  for (const item of rawItems) {
+    if (!item || !String(item).trim()) continue;
+    const norm = normalizeHostPattern(item);
+    if (norm && !seen.has(norm)) {
+      seen.add(norm);
+      result.push(norm);
+    }
+  }
+  return result;
+}
+function normalizeTargetHost(raw) {
+  let s = String(raw ?? "").trim().toLowerCase();
+  if (!s) return "";
+  if (s.startsWith("[")) {
+    const end = s.indexOf("]");
+    if (end > 0) return s.slice(1, end);
+  }
+  const colonIdx = s.indexOf(":");
+  if (colonIdx > -1) {
+    s = s.slice(0, colonIdx);
+  }
+  return s.replace(/\.$/, "");
+}
+function isHostAllowed(targetHost, allowedHosts) {
+  const host = normalizeTargetHost(targetHost);
+  if (!host || !Array.isArray(allowedHosts) || allowedHosts.length === 0) {
+    return false;
+  }
+  for (const rawPattern of allowedHosts) {
+    const pattern = String(rawPattern ?? "").trim().toLowerCase().replace(/\.$/, "");
+    if (!pattern) continue;
+    if (pattern === host) return true;
+    if (pattern.startsWith("*.")) {
+      const suffix = pattern.slice(2);
+      if (suffix && host.endsWith(`.${suffix}`) && host.length > suffix.length + 1) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+function narrowAllowedHosts(vaultAllowedHosts, requestedHosts) {
+  const base = normalizeHostList(vaultAllowedHosts);
+  const req = normalizeHostList(requestedHosts);
+  if (req.length === 0) return base;
+  if (base.length === 0) {
+    throw new Error(
+      "This secret has no allowed_hosts configured in Secret Vault. Configure allowed hosts in the Vault UI before using proxy mode."
+    );
+  }
+  const narrowed = [];
+  for (const h of req) {
+    if (h.startsWith("*.")) {
+      const suffix = h.slice(2);
+      const covered = base.some((b) => {
+        if (b === h) return true;
+        if (b.startsWith("*.")) {
+          const bSuffix = b.slice(2);
+          return suffix.endsWith(`.${bSuffix}`);
+        }
+        return false;
+      });
+      if (!covered) {
+        throw new Error(`Requested host pattern "${h}" is not permitted by vault policy [${base.join(", ")}].`);
+      }
+      narrowed.push(h);
+    } else if (isHostAllowed(h, base)) {
+      narrowed.push(h);
+    } else {
+      throw new Error(`Requested host "${h}" is not permitted by vault policy [${base.join(", ")}].`);
+    }
+  }
+  return narrowed;
+}
+
+// src/totp.mjs
+import crypto from "node:crypto";
+var BASE32_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+function base32Encode(buf) {
+  const bytes = Buffer.isBuffer(buf) ? buf : Buffer.from(buf);
+  let bits = 0;
+  let value = 0;
+  let output = "";
+  for (const byte of bytes) {
+    value = value << 8 | byte;
+    bits += 8;
+    while (bits >= 5) {
+      output += BASE32_ALPHABET[value >>> bits - 5 & 31];
+      bits -= 5;
+    }
+  }
+  if (bits > 0) {
+    output += BASE32_ALPHABET[value << 5 - bits & 31];
+  }
+  return output;
+}
+function base32Decode(str) {
+  const clean = String(str ?? "").toUpperCase().replace(/[\s=-]+/g, "");
+  let bits = 0;
+  let value = 0;
+  const out = [];
+  for (const ch of clean) {
+    const idx = BASE32_ALPHABET.indexOf(ch);
+    if (idx === -1) {
+      throw new Error(`Invalid Base32 character: "${ch}"`);
+    }
+    value = value << 5 | idx;
+    bits += 5;
+    if (bits >= 8) {
+      out.push(value >>> bits - 8 & 255);
+      bits -= 8;
+    }
+  }
+  return Buffer.from(out);
+}
+function generateTotpSecret(byteLength = 20) {
+  return base32Encode(crypto.randomBytes(byteLength));
+}
+function buildOtpAuthUri({
+  secret,
+  account = "VaultAdmin",
+  issuer = "Antigravity Secret Vault",
+  digits = 6,
+  period = 30
+}) {
+  const cleanSecret = String(secret ?? "").toUpperCase().replace(/\s+/g, "");
+  const label = `${encodeURIComponent(issuer)}:${encodeURIComponent(account)}`;
+  const params = new URLSearchParams({
+    secret: cleanSecret,
+    issuer,
+    algorithm: "SHA1",
+    digits: String(digits),
+    period: String(period)
+  });
+  return `otpauth://totp/${label}?${params.toString()}`;
+}
+function generateHotpCode(secretBase32, counter, digits = 6) {
+  const key = base32Decode(secretBase32);
+  const counterBuf = Buffer.alloc(8);
+  const big = BigInt(counter);
+  counterBuf.writeBigUInt64BE(big, 0);
+  const hmac = crypto.createHmac("sha1", key).update(counterBuf).digest();
+  const offset = hmac[hmac.length - 1] & 15;
+  const binary = (hmac[offset] & 127) << 24 | (hmac[offset + 1] & 255) << 16 | (hmac[offset + 2] & 255) << 8 | hmac[offset + 3] & 255;
+  const otp = binary % 10 ** digits;
+  return String(otp).padStart(digits, "0");
+}
+function getTimeStep(timestampMs = Date.now(), stepSeconds = 30) {
+  return Math.floor(timestampMs / 1e3 / stepSeconds);
+}
+function verifyTotpCode(secretBase32, rawCode, { timestampMs = Date.now(), stepSeconds = 30, digits = 6, window = 1, lastUsedStep = -1 } = {}) {
+  const code = String(rawCode ?? "").replace(/[\s-]+/g, "");
+  if (!new RegExp(`^\\d{${digits}}$`).test(code)) {
+    return { valid: false, matchedStep: -1, reason: "invalid_format" };
+  }
+  const currentStep = getTimeStep(timestampMs, stepSeconds);
+  const codeBuf = Buffer.from(code, "utf8");
+  for (let delta = -window; delta <= window; delta++) {
+    const candidateStep = currentStep + delta;
+    if (candidateStep < 0) continue;
+    const expected = generateHotpCode(secretBase32, candidateStep, digits);
+    const expectedBuf = Buffer.from(expected, "utf8");
+    if (expectedBuf.length === codeBuf.length && crypto.timingSafeEqual(expectedBuf, codeBuf)) {
+      if (candidateStep <= lastUsedStep) {
+        return { valid: false, matchedStep: candidateStep, reason: "replayed" };
+      }
+      return { valid: true, matchedStep: candidateStep, reason: "ok" };
+    }
+  }
+  return { valid: false, matchedStep: -1, reason: "mismatch" };
+}
+
+// src/vault-store.mjs
+var SECRET_NAME_RE = /^[A-Z][A-Z0-9_]{0,127}$/;
+var VAULT_VERSION = 2;
+var VAULT_CIPHER = "aes-256-gcm";
+var ENCRYPTED_PREFIX = "v2:aes-256-gcm:";
+var AAD_PREFIX = "antigravity-secret-vault:v2:";
+var TOTP_AAD_LABEL = "__TOTP_SECRET__";
+var POINTER_DIR = path.join(os.homedir(), ".config", "antigravity-secret-vault");
+var POINTER_FILE = path.join(POINTER_DIR, "active-vault-path");
+var DEFAULT_DATA_DIR = path.join(POINTER_DIR, "data");
+var PLUGIN_DATA_DIR = path.join(os.homedir(), ".gemini", "antigravity", "plugin_data", "secret-vault");
+var DEFAULT_MASTER_KEY_FILE = path.join(POINTER_DIR, ".master.key");
+function normalizeSecretName(raw) {
+  return String(raw ?? "").trim().toUpperCase();
+}
+function validateSecretName(name) {
+  if (!SECRET_NAME_RE.test(name)) {
+    throw new Error(
+      `Invalid secret name "${name}". Use uppercase letters, digits, and underscores starting with a letter (e.g. GEMINI_API_KEY).`
+    );
+  }
+  return name;
+}
+function maskSecret(value) {
+  const str = String(value ?? "");
+  if (!str) return "";
+  if (str.length <= 8) return "\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022";
+  return `${str.slice(0, 4)}\u2022\u2022\u2022\u2022${str.slice(-4)}`;
+}
+function ensurePrivateDir(dirPath) {
+  fs.mkdirSync(dirPath, { recursive: true, mode: 448 });
+  try {
+    fs.chmodSync(dirPath, 448);
+  } catch {
+  }
+}
+function isInsideDir(targetPath, parentDir) {
+  const rel = path.relative(path.resolve(parentDir), path.resolve(targetPath));
+  return rel === "" || !rel.startsWith("..") && !path.isAbsolute(rel);
+}
+function deriveKeyFromRawInput(raw) {
+  const trimmed = String(raw ?? "").trim();
+  if (/^[0-9a-fA-F]{64}$/.test(trimmed)) {
+    return Buffer.from(trimmed, "hex");
+  }
+  return Buffer.from(
+    crypto2.hkdfSync(
+      "sha256",
+      Buffer.from(trimmed, "utf8"),
+      Buffer.from("antigravity-secret-vault:salt:v2", "utf8"),
+      Buffer.from("antigravity-secret-vault:master-key:v2", "utf8"),
+      32
+    )
+  );
+}
+function computeKeyId(keyBuf) {
+  return crypto2.createHash("sha256").update(keyBuf).digest("hex").slice(0, 8);
+}
+function resolveKeyFilePath(vaultPath) {
+  const explicitKeyPath = process.env.SECRET_VAULT_KEY_PATH && process.env.SECRET_VAULT_KEY_PATH.trim();
+  if (explicitKeyPath) {
+    return path.resolve(explicitKeyPath);
+  }
+  const absVault = path.resolve(vaultPath);
+  if (isInsideDir(absVault, PLUGIN_DATA_DIR) || isInsideDir(absVault, POINTER_DIR)) {
+    return DEFAULT_MASTER_KEY_FILE;
+  }
+  return path.join(path.dirname(absVault), ".vault.key");
+}
+function loadOrCreateMasterKey(vaultPath, { createIfMissing = true } = {}) {
+  if (process.env.SECRET_VAULT_KEY && process.env.SECRET_VAULT_KEY.trim()) {
+    return deriveKeyFromRawInput(process.env.SECRET_VAULT_KEY);
+  }
+  const keyPath = resolveKeyFilePath(vaultPath);
+  if (fs.existsSync(keyPath)) {
+    const raw = fs.readFileSync(keyPath, "utf8").trim();
+    if (!raw) {
+      throw new Error(`Secret Vault key file is empty: ${keyPath}`);
+    }
+    return deriveKeyFromRawInput(raw);
+  }
+  if (!createIfMissing) {
+    throw new Error(
+      `Secret Vault master key not found at ${keyPath}. Set SECRET_VAULT_KEY or restore the key file.`
+    );
+  }
+  const keyDir = path.dirname(keyPath);
+  ensurePrivateDir(keyDir);
+  const keyBuf = crypto2.randomBytes(32);
+  const tmpKeyPath = path.join(keyDir, `.key.${crypto2.randomBytes(6).toString("hex")}.tmp`);
+  fs.writeFileSync(tmpKeyPath, `${keyBuf.toString("hex")}
+`, { mode: 384 });
+  try {
+    fs.chmodSync(tmpKeyPath, 384);
+  } catch {
+  }
+  fs.renameSync(tmpKeyPath, keyPath);
+  try {
+    fs.chmodSync(keyPath, 384);
+  } catch {
+  }
+  return keyBuf;
+}
+function encryptPayloadWithAad(plaintext, aadLabel, keyBuf) {
+  const iv = crypto2.randomBytes(12);
+  const cipher = crypto2.createCipheriv(VAULT_CIPHER, keyBuf, iv);
+  cipher.setAAD(Buffer.from(`${AAD_PREFIX}${aadLabel}`, "utf8"));
+  const ct = Buffer.concat([cipher.update(String(plaintext), "utf8"), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return `${ENCRYPTED_PREFIX}${iv.toString("hex")}:${tag.toString("hex")}:${ct.toString("hex")}`;
+}
+function decryptPayloadWithAad(encryptedPayload, aadLabel, keyBuf) {
+  const str = String(encryptedPayload ?? "");
+  if (!str.startsWith(ENCRYPTED_PREFIX)) {
+    throw new Error(`Unsupported encrypted payload format for ${aadLabel}.`);
+  }
+  const rest = str.slice(ENCRYPTED_PREFIX.length);
+  const parts = rest.split(":");
+  if (parts.length !== 3) {
+    throw new Error(`Malformed encrypted payload for ${aadLabel}.`);
+  }
+  const [ivHex, tagHex, ctHex] = parts;
+  const iv = Buffer.from(ivHex, "hex");
+  const tag = Buffer.from(tagHex, "hex");
+  const ct = Buffer.from(ctHex, "hex");
+  if (iv.length !== 12 || tag.length !== 16) {
+    throw new Error(`Invalid AES-256-GCM parameters for ${aadLabel}.`);
+  }
+  const decipher = crypto2.createDecipheriv(VAULT_CIPHER, keyBuf, iv);
+  decipher.setAAD(Buffer.from(`${AAD_PREFIX}${aadLabel}`, "utf8"));
+  decipher.setAuthTag(tag);
+  const pt = Buffer.concat([decipher.update(ct), decipher.final()]);
+  return pt.toString("utf8");
+}
+function encryptSecretValue(plaintext, name, keyBuf) {
+  const cleanName = validateSecretName(normalizeSecretName(name));
+  return encryptPayloadWithAad(plaintext, cleanName, keyBuf);
+}
+function decryptSecretValue(encryptedPayload, name, keyBuf) {
+  const cleanName = validateSecretName(normalizeSecretName(name));
+  return decryptPayloadWithAad(encryptedPayload, cleanName, keyBuf);
+}
+function resolveVaultFile(dataDirArg) {
+  const dir = dataDirArg && String(dataDirArg).trim() ? String(dataDirArg).trim() : DEFAULT_DATA_DIR;
+  ensurePrivateDir(dir);
+  const vaultPath = path.join(dir, "vault.json");
+  try {
+    ensurePrivateDir(POINTER_DIR);
+    fs.writeFileSync(POINTER_FILE, `${vaultPath}
+`, { mode: 384 });
+    fs.chmodSync(POINTER_FILE, 384);
+  } catch {
+  }
+  return vaultPath;
+}
+function readRawVault(vaultPath) {
+  if (!fs.existsSync(vaultPath)) {
+    return { version: VAULT_VERSION, cipher: VAULT_CIPHER, keyId: null, security: {}, secrets: {} };
+  }
+  const text = fs.readFileSync(vaultPath, "utf8");
+  if (!text.trim()) {
+    return { version: VAULT_VERSION, cipher: VAULT_CIPHER, keyId: null, security: {}, secrets: {} };
+  }
+  const parsed = JSON.parse(text);
+  if (!parsed || typeof parsed !== "object" || typeof parsed.secrets !== "object") {
+    return { version: VAULT_VERSION, cipher: VAULT_CIPHER, keyId: null, security: {}, secrets: {} };
+  }
+  return {
+    version: parsed.version || 1,
+    cipher: parsed.cipher || null,
+    keyId: parsed.keyId || null,
+    security: parsed.security && typeof parsed.security === "object" ? parsed.security : {},
+    secrets: parsed.secrets
+  };
+}
+function writeRawVault(vaultPath, data) {
+  const dir = path.dirname(vaultPath);
+  ensurePrivateDir(dir);
+  const payload = {
+    version: data.version || VAULT_VERSION,
+    cipher: data.cipher || VAULT_CIPHER,
+    keyId: data.keyId || null,
+    ...data.security && Object.keys(data.security).length > 0 ? { security: data.security } : {},
+    secrets: data.secrets || {}
+  };
+  const tmpPath = path.join(dir, `.vault.${crypto2.randomBytes(6).toString("hex")}.tmp`);
+  fs.writeFileSync(tmpPath, JSON.stringify(payload, null, 2) + "\n", { mode: 384 });
+  try {
+    fs.chmodSync(tmpPath, 384);
+  } catch {
+  }
+  fs.renameSync(tmpPath, vaultPath);
+  try {
+    fs.chmodSync(vaultPath, 384);
+  } catch {
+  }
+}
+function buildEncryptedEntry(name, cleanValue, description, updatedAt, keyBuf, allowedHosts = []) {
+  const normalizedHosts = normalizeHostList(allowedHosts);
+  return {
+    encrypted: encryptSecretValue(cleanValue, name, keyBuf),
+    masked: maskSecret(cleanValue),
+    length: cleanValue.length,
+    description: String(description ?? "").trim(),
+    allowedHosts: normalizedHosts,
+    updatedAt
+  };
+}
+function migrateVaultToEncrypted(vaultPath) {
+  if (!fs.existsSync(vaultPath)) {
+    return { migratedCount: 0, totalCount: 0, alreadyEncrypted: true, keyId: null };
+  }
+  const data = readRawVault(vaultPath);
+  const entries = Object.entries(data.secrets);
+  let migratedCount = 0;
+  let needsWrite = data.version !== VAULT_VERSION || data.cipher !== VAULT_CIPHER || !data.keyId;
+  const keyBuf = loadOrCreateMasterKey(vaultPath, { createIfMissing: true });
+  const keyId = computeKeyId(keyBuf);
+  const nextSecrets = {};
+  for (const [rawName, entry] of entries) {
+    if (!entry || typeof entry !== "object") continue;
+    if (entry.encrypted && !entry.value) {
+      nextSecrets[rawName] = entry;
+      continue;
+    }
+    if (entry.value) {
+      const cleanName = validateSecretName(normalizeSecretName(rawName));
+      const cleanVal = String(entry.value).trim();
+      if (cleanVal) {
+        nextSecrets[cleanName] = buildEncryptedEntry(
+          cleanName,
+          cleanVal,
+          entry.description || "",
+          entry.updatedAt || (/* @__PURE__ */ new Date()).toISOString(),
+          keyBuf,
+          entry.allowedHosts || []
+        );
+        migratedCount += 1;
+        needsWrite = true;
+      }
+    }
+  }
+  if (needsWrite) {
+    writeRawVault(vaultPath, {
+      version: VAULT_VERSION,
+      cipher: VAULT_CIPHER,
+      keyId: data.keyId || keyId,
+      security: data.security || {},
+      secrets: nextSecrets
+    });
+  }
+  return {
+    migratedCount,
+    totalCount: Object.keys(nextSecrets).length,
+    alreadyEncrypted: migratedCount === 0 && !needsWrite,
+    keyId: data.keyId || keyId
+  };
+}
+function extractEntryMetadata(name, entry) {
+  const hasEncrypted = Boolean(entry && typeof entry.encrypted === "string" && entry.encrypted.startsWith(ENCRYPTED_PREFIX));
+  const hasPlain = Boolean(entry && typeof entry.value === "string" && entry.value.length > 0);
+  if (!hasEncrypted && !hasPlain) return null;
+  const allowedHosts = Array.isArray(entry.allowedHosts) ? entry.allowedHosts : [];
+  return {
+    name,
+    description: entry.description || "",
+    masked: hasEncrypted ? entry.masked || "\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022" : maskSecret(entry.value),
+    length: hasEncrypted ? Number(entry.length || 0) : String(entry.value ?? "").length,
+    allowedHosts,
+    suggestedHosts: suggestAllowedHosts(name),
+    updatedAt: entry.updatedAt || null,
+    encrypted: hasEncrypted
+  };
+}
+var SecretVaultStore = class {
+  constructor(dataDir) {
+    this.vaultPath = resolveVaultFile(dataDir);
+    if (fs.existsSync(this.vaultPath)) {
+      try {
+        migrateVaultToEncrypted(this.vaultPath);
+      } catch {
+      }
+    }
+  }
+  listMetadata() {
+    const data = readRawVault(this.vaultPath);
+    return Object.entries(data.secrets).map(([name, entry]) => extractEntryMetadata(name, entry)).filter(Boolean).sort((a, b) => a.name.localeCompare(b.name));
+  }
+  has(rawName) {
+    const name = validateSecretName(normalizeSecretName(rawName));
+    const data = readRawVault(this.vaultPath);
+    const meta = extractEntryMetadata(name, data.secrets[name]);
+    if (!meta) {
+      return {
+        exists: false,
+        name,
+        masked: null,
+        description: "",
+        allowedHosts: [],
+        suggestedHosts: suggestAllowedHosts(name),
+        updatedAt: null,
+        encrypted: false
+      };
+    }
+    return {
+      exists: true,
+      name,
+      masked: meta.masked,
+      description: meta.description,
+      allowedHosts: meta.allowedHosts,
+      suggestedHosts: meta.suggestedHosts,
+      updatedAt: meta.updatedAt,
+      encrypted: meta.encrypted
+    };
+  }
+  getTotpStatus() {
+    const data = readRawVault(this.vaultPath);
+    const totp = data.security?.totp;
+    return {
+      enabled: Boolean(totp?.enabled && totp?.encryptedSecret),
+      updatedAt: totp?.updatedAt || null
+    };
+  }
+  createTotpSetup(account = "VaultAdmin") {
+    const secretBase32 = generateTotpSecret();
+    const otpauthUri = buildOtpAuthUri({ secret: secretBase32, account });
+    return { secretBase32, otpauthUri };
+  }
+  enableTotp(secretBase32, verificationCode, { timestampMs = Date.now() } = {}) {
+    const cleanSecret = String(secretBase32 ?? "").trim().toUpperCase().replace(/\s+/g, "");
+    if (!cleanSecret) {
+      throw new Error("TOTP setup secret is required.");
+    }
+    const check = verifyTotpCode(cleanSecret, verificationCode, { timestampMs, lastUsedStep: -1 });
+    if (!check.valid) {
+      throw new Error("Invalid 6-digit 2FA verification code. Check your authenticator clock and try again.");
+    }
+    const keyBuf = loadOrCreateMasterKey(this.vaultPath, { createIfMissing: true });
+    const keyId = computeKeyId(keyBuf);
+    const data = readRawVault(this.vaultPath);
+    if (data.keyId && data.keyId !== keyId) {
+      throw new Error(`Secret Vault master key mismatch (expected keyId ${data.keyId}, got ${keyId}).`);
+    }
+    const updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+    const nextSecurity = {
+      ...data.security || {},
+      totp: {
+        enabled: true,
+        encryptedSecret: encryptPayloadWithAad(cleanSecret, TOTP_AAD_LABEL, keyBuf),
+        lastUsedStep: check.matchedStep,
+        updatedAt
+      }
+    };
+    writeRawVault(this.vaultPath, {
+      version: VAULT_VERSION,
+      cipher: VAULT_CIPHER,
+      keyId: data.keyId || keyId,
+      security: nextSecurity,
+      secrets: data.secrets
+    });
+    return { ok: true, enabled: true, updatedAt };
+  }
+  verifyTotp(code, { timestampMs = Date.now() } = {}) {
+    const data = readRawVault(this.vaultPath);
+    const totp = data.security?.totp;
+    if (!totp?.enabled || !totp?.encryptedSecret) {
+      return { valid: true, enabled: false, reason: "totp_not_enabled" };
+    }
+    const keyBuf = loadOrCreateMasterKey(this.vaultPath, { createIfMissing: false });
+    if (data.keyId && data.keyId !== computeKeyId(keyBuf)) {
+      throw new Error(
+        `Secret Vault master key mismatch (expected keyId ${data.keyId}, got ${computeKeyId(keyBuf)}).`
+      );
+    }
+    const secretBase32 = decryptPayloadWithAad(totp.encryptedSecret, TOTP_AAD_LABEL, keyBuf);
+    const check = verifyTotpCode(secretBase32, code, {
+      timestampMs,
+      lastUsedStep: Number.isInteger(totp.lastUsedStep) ? totp.lastUsedStep : -1
+    });
+    if (!check.valid) {
+      return { valid: false, enabled: true, reason: check.reason };
+    }
+    const nextSecurity = {
+      ...data.security || {},
+      totp: {
+        ...totp,
+        lastUsedStep: check.matchedStep
+      }
+    };
+    writeRawVault(this.vaultPath, {
+      version: data.version || VAULT_VERSION,
+      cipher: data.cipher || VAULT_CIPHER,
+      keyId: data.keyId || null,
+      security: nextSecurity,
+      secrets: data.secrets
+    });
+    return { valid: true, enabled: true, matchedStep: check.matchedStep, reason: "ok" };
+  }
+  requireTotpIfEnabled(code, { timestampMs = Date.now() } = {}) {
+    const status = this.getTotpStatus();
+    if (!status.enabled) return { verified: true, enabled: false };
+    if (!code || !String(code).trim()) {
+      throw new Error("2FA verification code required. Enter your 6-digit authenticator code.");
+    }
+    const res = this.verifyTotp(code, { timestampMs });
+    if (!res.valid) {
+      if (res.reason === "replayed") {
+        throw new Error("That 2FA code was already used. Wait for the next 6-digit code.");
+      }
+      throw new Error("Invalid 6-digit 2FA code.");
+    }
+    return { verified: true, enabled: true };
+  }
+  disableTotp(code, { timestampMs = Date.now() } = {}) {
+    const status = this.getTotpStatus();
+    if (!status.enabled) return { ok: true, enabled: false };
+    this.requireTotpIfEnabled(code, { timestampMs });
+    const data = readRawVault(this.vaultPath);
+    const nextSecurity = { ...data.security || {} };
+    delete nextSecurity.totp;
+    writeRawVault(this.vaultPath, {
+      version: data.version || VAULT_VERSION,
+      cipher: data.cipher || VAULT_CIPHER,
+      keyId: data.keyId || null,
+      security: nextSecurity,
+      secrets: data.secrets
+    });
+    return { ok: true, enabled: false };
+  }
+  save(rawName, value, description = "", options = {}) {
+    const name = validateSecretName(normalizeSecretName(rawName));
+    const cleanValue = String(value ?? "").trim();
+    if (!cleanValue) {
+      throw new Error("Secret value cannot be empty.");
+    }
+    if (options.requireTotp !== false) {
+      this.requireTotpIfEnabled(options.totpCode);
+    }
+    const keyBuf = loadOrCreateMasterKey(this.vaultPath, { createIfMissing: true });
+    const keyId = computeKeyId(keyBuf);
+    const data = readRawVault(this.vaultPath);
+    if (data.keyId && data.keyId !== keyId) {
+      throw new Error(
+        `Secret Vault master key mismatch (expected keyId ${data.keyId}, got ${keyId}).`
+      );
+    }
+    const nextSecrets = {};
+    for (const [k, existing] of Object.entries(data.secrets)) {
+      if (!existing || typeof existing !== "object") continue;
+      if (existing.encrypted && !existing.value) {
+        nextSecrets[k] = existing;
+      } else if (existing.value) {
+        const cleanK = validateSecretName(normalizeSecretName(k));
+        nextSecrets[cleanK] = buildEncryptedEntry(
+          cleanK,
+          String(existing.value).trim(),
+          existing.description || "",
+          existing.updatedAt || (/* @__PURE__ */ new Date()).toISOString(),
+          keyBuf,
+          existing.allowedHosts || []
+        );
+      }
+    }
+    const prevEntry = nextSecrets[name];
+    const allowedHosts = options.allowedHosts !== void 0 ? normalizeHostList(options.allowedHosts) : Array.isArray(prevEntry?.allowedHosts) ? prevEntry.allowedHosts : [];
+    const updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+    nextSecrets[name] = buildEncryptedEntry(name, cleanValue, description, updatedAt, keyBuf, allowedHosts);
+    writeRawVault(this.vaultPath, {
+      version: VAULT_VERSION,
+      cipher: VAULT_CIPHER,
+      keyId,
+      security: data.security || {},
+      secrets: nextSecrets
+    });
+    return {
+      ok: true,
+      name,
+      masked: nextSecrets[name].masked,
+      description: nextSecrets[name].description,
+      allowedHosts: nextSecrets[name].allowedHosts,
+      updatedAt,
+      encrypted: true
+    };
+  }
+  updatePolicy(rawName, { allowedHosts, description, totpCode, requireTotp = true } = {}) {
+    const name = validateSecretName(normalizeSecretName(rawName));
+    if (requireTotp) {
+      this.requireTotpIfEnabled(totpCode);
+    }
+    const data = readRawVault(this.vaultPath);
+    const existing = data.secrets[name];
+    if (!existing) {
+      throw new Error(`Secret ${name} not found in Secret Vault.`);
+    }
+    const nextHosts = allowedHosts !== void 0 ? normalizeHostList(allowedHosts) : existing.allowedHosts || [];
+    const nextDesc = description !== void 0 ? String(description ?? "").trim() : existing.description || "";
+    const updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+    data.secrets[name] = {
+      ...existing,
+      allowedHosts: nextHosts,
+      description: nextDesc,
+      updatedAt
+    };
+    writeRawVault(this.vaultPath, {
+      version: data.version || VAULT_VERSION,
+      cipher: data.cipher || VAULT_CIPHER,
+      keyId: data.keyId || null,
+      security: data.security || {},
+      secrets: data.secrets
+    });
+    return {
+      ok: true,
+      name,
+      masked: existing.masked || "\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022",
+      description: nextDesc,
+      allowedHosts: nextHosts,
+      updatedAt
+    };
+  }
+  remove(rawName, { totpCode, requireTotp = true } = {}) {
+    const name = validateSecretName(normalizeSecretName(rawName));
+    if (requireTotp) {
+      this.requireTotpIfEnabled(totpCode);
+    }
+    const data = readRawVault(this.vaultPath);
+    const existed = Object.prototype.hasOwnProperty.call(data.secrets, name);
+    if (existed) {
+      delete data.secrets[name];
+      writeRawVault(this.vaultPath, {
+        version: data.version || VAULT_VERSION,
+        cipher: data.cipher || VAULT_CIPHER,
+        keyId: data.keyId || null,
+        security: data.security || {},
+        secrets: data.secrets
+      });
+    }
+    return { ok: true, name, deleted: existed };
+  }
+};
+function loadSecretsWithPolicy(vaultPath, names) {
+  const data = readRawVault(vaultPath);
+  const result = {};
+  const missing = [];
+  let keyBuf = null;
+  for (const rawName of names) {
+    const name = validateSecretName(normalizeSecretName(rawName));
+    const entry = data.secrets[name];
+    if (!entry) {
+      missing.push(name);
+      continue;
+    }
+    let value = null;
+    if (entry.encrypted) {
+      if (!keyBuf) {
+        keyBuf = loadOrCreateMasterKey(vaultPath, { createIfMissing: false });
+        if (data.keyId && data.keyId !== computeKeyId(keyBuf)) {
+          throw new Error(
+            `Secret Vault master key mismatch (expected keyId ${data.keyId}, got ${computeKeyId(keyBuf)}).`
+          );
+        }
+      }
+      value = decryptSecretValue(entry.encrypted, name, keyBuf);
+    } else if (entry.value) {
+      value = entry.value;
+    } else {
+      missing.push(name);
+      continue;
+    }
+    result[name] = {
+      name,
+      value,
+      masked: entry.masked || maskSecret(value),
+      description: entry.description || "",
+      allowedHosts: Array.isArray(entry.allowedHosts) ? entry.allowedHosts : []
+    };
+  }
+  if (missing.length > 0) {
+    throw new Error(`Missing secret(s) in Secret Vault: ${missing.join(", ")}`);
+  }
+  return result;
+}
+
+// src/ca.mjs
+var MAX_CERT_CACHE = 256;
+function chmodSafe(filePath, mode) {
+  try {
+    fs2.chmodSync(filePath, mode);
+  } catch {
+  }
+}
+var LocalCertificateAuthority = class {
+  constructor(caDir) {
+    this.caDir = caDir;
+    this.caKeyPath = path2.join(caDir, "ca.key");
+    this.caCertPath = path2.join(caDir, "ca.crt");
+    this.caSerialPath = path2.join(caDir, "ca.srl");
+    this._leafCache = /* @__PURE__ */ new Map();
+    this._ensureCa();
+  }
+  _ensureCa() {
+    ensurePrivateDir(this.caDir);
+    if (fs2.existsSync(this.caKeyPath) && fs2.existsSync(this.caCertPath)) {
+      chmodSafe(this.caKeyPath, 384);
+      chmodSafe(this.caCertPath, 420);
+      return;
+    }
+    const tmpKey = path2.join(this.caDir, `.ca.${crypto3.randomBytes(6).toString("hex")}.key`);
+    const tmpCert = path2.join(this.caDir, `.ca.${crypto3.randomBytes(6).toString("hex")}.crt`);
+    try {
+      execFileSync(
+        "openssl",
+        [
+          "req",
+          "-x509",
+          "-newkey",
+          "rsa:2048",
+          "-nodes",
+          "-sha256",
+          "-days",
+          "3650",
+          "-subj",
+          "/CN=Antigravity Secret Vault Local Proxy CA/O=Antigravity Secret Vault",
+          "-addext",
+          "basicConstraints=critical,CA:TRUE,pathlen:0",
+          "-addext",
+          "keyUsage=critical,keyCertSign,cRLSign",
+          "-keyout",
+          tmpKey,
+          "-out",
+          tmpCert
+        ],
+        { stdio: "pipe" }
+      );
+      chmodSafe(tmpKey, 384);
+      chmodSafe(tmpCert, 420);
+      fs2.renameSync(tmpKey, this.caKeyPath);
+      fs2.renameSync(tmpCert, this.caCertPath);
+    } finally {
+      if (fs2.existsSync(tmpKey)) fs2.rmSync(tmpKey, { force: true });
+      if (fs2.existsSync(tmpCert)) fs2.rmSync(tmpCert, { force: true });
+    }
+  }
+  getCaCertPem() {
+    return fs2.readFileSync(this.caCertPath, "utf8");
+  }
+  getLeafCertForHost(rawHost) {
+    const host = String(rawHost ?? "").trim().toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "");
+    if (!host) {
+      throw new Error("Cannot issue leaf certificate for empty host.");
+    }
+    const cached = this._leafCache.get(host);
+    if (cached && cached.expiresAt > Date.now() + 6e4) {
+      return cached;
+    }
+    const tmpDir = fs2.mkdtempSync(path2.join(os2.tmpdir(), "sv-leaf-"));
+    try {
+      const leafKeyPath = path2.join(tmpDir, "leaf.key");
+      const leafCsrPath = path2.join(tmpDir, "leaf.csr");
+      const leafCertPath = path2.join(tmpDir, "leaf.crt");
+      const extPath = path2.join(tmpDir, "ext.cnf");
+      const ipVersion = net.isIP(host);
+      const sanLine = ipVersion > 0 ? `IP:${host}` : `DNS:${host}`;
+      const cn = host.length <= 64 ? host : host.slice(0, 64);
+      fs2.writeFileSync(
+        extPath,
+        [
+          "basicConstraints=CA:FALSE",
+          "keyUsage=critical,digitalSignature,keyEncipherment",
+          "extendedKeyUsage=serverAuth",
+          `subjectAltName=${sanLine}`,
+          ""
+        ].join("\n"),
+        { mode: 384 }
+      );
+      execFileSync(
+        "openssl",
+        [
+          "req",
+          "-new",
+          "-newkey",
+          "rsa:2048",
+          "-nodes",
+          "-keyout",
+          leafKeyPath,
+          "-out",
+          leafCsrPath,
+          "-subj",
+          `/CN=${cn}`
+        ],
+        { stdio: "pipe" }
+      );
+      const signArgs = [
+        "x509",
+        "-req",
+        "-in",
+        leafCsrPath,
+        "-CA",
+        this.caCertPath,
+        "-CAkey",
+        this.caKeyPath,
+        "-CAserial",
+        this.caSerialPath,
+        "-CAcreateserial",
+        "-out",
+        leafCertPath,
+        "-days",
+        "7",
+        "-sha256",
+        "-extfile",
+        extPath
+      ];
+      execFileSync("openssl", signArgs, { stdio: "pipe" });
+      const entry = {
+        key: fs2.readFileSync(leafKeyPath, "utf8"),
+        cert: fs2.readFileSync(leafCertPath, "utf8"),
+        expiresAt: Date.now() + 6 * 24 * 60 * 60 * 1e3
+      };
+      if (this._leafCache.size >= MAX_CERT_CACHE) {
+        const oldestKey = this._leafCache.keys().next().value;
+        this._leafCache.delete(oldestKey);
+      }
+      this._leafCache.set(host, entry);
+      return entry;
+    } finally {
+      fs2.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  }
+};
+
+// src/proxy-daemon.mjs
+var PLACEHOLDER_PREFIX = "sv_tok_";
+var PLACEHOLDER_RE = /sv_tok_[a-f0-9]{24}/g;
+var MAX_AUDIT_ENTRIES = 500;
+var MAX_REQUEST_BODY_BYTES = 25 * 1024 * 1024;
+function readStreamToBuffer(stream, maxBytes = MAX_REQUEST_BODY_BYTES) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let total = 0;
+    stream.on("data", (chunk) => {
+      total += chunk.length;
+      if (total > maxBytes) {
+        reject(new Error(`Request body exceeded max size (${maxBytes} bytes).`));
+        stream.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    stream.on("end", () => resolve(Buffer.concat(chunks)));
+    stream.on("error", reject);
+  });
+}
+function readJsonBody(req) {
+  return readStreamToBuffer(req, 1024 * 1024).then((buf) => {
+    const text = buf.toString("utf8").trim();
+    if (!text) return {};
+    return JSON.parse(text);
+  });
+}
+function sendJson(res, statusCode, payload) {
+  const body = JSON.stringify(payload);
+  res.writeHead(statusCode, {
+    "content-type": "application/json; charset=utf-8",
+    "content-length": Buffer.byteLength(body),
+    "cache-control": "no-store"
+  });
+  res.end(body);
+}
+function scrubString(str, secretValues) {
+  let out = str;
+  for (const val of secretValues) {
+    if (val && val.length >= 4 && out.includes(val)) {
+      out = out.split(val).join("[REDACTED_SECRET]");
+    }
+  }
+  return out;
+}
+function scrubBuffer(buf, secretValues) {
+  if (!buf || buf.length === 0 || secretValues.length === 0) return buf;
+  let found = false;
+  for (const val of secretValues) {
+    if (val && val.length >= 4 && buf.includes(Buffer.from(val, "utf8"))) {
+      found = true;
+      break;
+    }
+  }
+  if (!found) return buf;
+  return Buffer.from(scrubString(buf.toString("utf8"), secretValues), "utf8");
+}
+function sanitizeForwardHeaders(rawHeaders, hostHeader, bodyLength) {
+  const hopByHop = /* @__PURE__ */ new Set([
+    "connection",
+    "keep-alive",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "proxy-connection",
+    "te",
+    "trailers",
+    "transfer-encoding",
+    "upgrade"
+  ]);
+  const out = {};
+  for (const [k, v] of Object.entries(rawHeaders || {})) {
+    const lower = k.toLowerCase();
+    if (hopByHop.has(lower)) continue;
+    if (lower === "content-length") continue;
+    out[lower] = v;
+  }
+  if (hostHeader) {
+    out.host = hostHeader;
+  }
+  if (bodyLength !== void 0 && bodyLength !== null) {
+    out["content-length"] = String(bodyLength);
+  }
+  return out;
+}
+var SecretVaultProxyDaemon = class {
+  constructor(options = {}) {
+    this.dataDir = options.dataDir || "";
+    this.store = options.store || new SecretVaultStore(this.dataDir);
+    this.vaultPath = this.store.vaultPath;
+    this.caDir = options.caDir || path3.join(path3.dirname(this.vaultPath), "ca");
+    this.ca = new LocalCertificateAuthority(this.caDir);
+    this.proxyHost = options.proxyHost || "127.0.0.1";
+    this.proxyPort = options.proxyPort ?? 0;
+    this.controlHost = options.controlHost || "127.0.0.1";
+    this.controlPort = options.controlPort ?? null;
+    this.controlSocketPath = options.controlSocketPath || null;
+    this.adminToken = options.adminToken || null;
+    this.blockExfil = options.blockExfil !== false;
+    this.defaultTtlSeconds = Number(options.defaultTtlSeconds || 900);
+    this.upstreamCaCert = options.upstreamCaCert || null;
+    this.upstreamRejectUnauthorized = options.upstreamRejectUnauthorized !== false;
+    this._leasesById = /* @__PURE__ */ new Map();
+    this._leaseIdByPlaceholder = /* @__PURE__ */ new Map();
+    this._secretByLeaseId = /* @__PURE__ */ new Map();
+    this._auditLog = [];
+    this._proxyServer = null;
+    this._mitmHttpServer = null;
+    this._controlServer = null;
+  }
+  _recordAudit(event) {
+    const entry = {
+      id: crypto4.randomBytes(6).toString("hex"),
+      timestamp: (/* @__PURE__ */ new Date()).toISOString(),
+      ...event
+    };
+    this._auditLog.push(entry);
+    if (this._auditLog.length > MAX_AUDIT_ENTRIES) {
+      this._auditLog.shift();
+    }
+    return entry;
+  }
+  getAuditLog(limit = 100) {
+    return this._auditLog.slice(-Math.max(1, Math.min(limit, MAX_AUDIT_ENTRIES))).reverse();
+  }
+  listLeases() {
+    const now = Date.now();
+    const out = [];
+    for (const lease of this._leasesById.values()) {
+      const expired = lease.expiresAt <= now;
+      out.push({
+        leaseId: lease.leaseId,
+        secretName: lease.secretName,
+        masked: lease.masked,
+        allowedHosts: lease.allowedHosts,
+        createdAt: lease.createdAt,
+        expiresAt: new Date(lease.expiresAt).toISOString(),
+        active: !lease.revoked && !expired && (lease.maxUses == null || lease.uses < lease.maxUses),
+        revoked: lease.revoked,
+        expired,
+        uses: lease.uses,
+        maxUses: lease.maxUses
+      });
+    }
+    return out.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  }
+  /**
+   * Issues revocable capability leases for one or more secrets.
+   * Returns opaque placeholder tokens; raw secret values stay inside the daemon.
+   */
+  issueLeases({ secrets, ttlSeconds, allowedHosts, maxUses = null }) {
+    if (!Array.isArray(secrets) || secrets.length === 0) {
+      throw new Error("At least one secret name is required to issue a lease.");
+    }
+    const ttl = Math.max(5, Math.min(Number(ttlSeconds || this.defaultTtlSeconds), 24 * 60 * 60));
+    const loaded = loadSecretsWithPolicy(this.vaultPath, secrets);
+    const issued = [];
+    for (const rawName of secrets) {
+      const name = validateSecretName(normalizeSecretName(rawName));
+      const item = loaded[name];
+      const effectiveHosts = narrowAllowedHosts(item.allowedHosts, allowedHosts);
+      if (effectiveHosts.length === 0) {
+        throw new Error(
+          `Secret ${name} has no allowed_hosts configured. Set allowed hosts in Secret Vault UI before issuing a proxy lease.`
+        );
+      }
+      const leaseId = `lease_${crypto4.randomBytes(6).toString("hex")}`;
+      const placeholder = `${PLACEHOLDER_PREFIX}${crypto4.randomBytes(12).toString("hex")}`;
+      const now = Date.now();
+      const expiresAt = now + ttl * 1e3;
+      const lease = {
+        leaseId,
+        placeholder,
+        secretName: name,
+        masked: item.masked,
+        allowedHosts: effectiveHosts,
+        createdAt: new Date(now).toISOString(),
+        expiresAt,
+        revoked: false,
+        uses: 0,
+        maxUses: maxUses != null ? Number(maxUses) : null
+      };
+      this._leasesById.set(leaseId, lease);
+      this._leaseIdByPlaceholder.set(placeholder, leaseId);
+      this._secretByLeaseId.set(leaseId, item.value);
+      this._recordAudit({
+        action: "LEASE_ISSUED",
+        leaseId,
+        secretName: name,
+        allowedHosts: effectiveHosts,
+        ttlSeconds: ttl
+      });
+      issued.push({
+        leaseId,
+        secretName: name,
+        masked: item.masked,
+        placeholder,
+        allowedHosts: effectiveHosts,
+        expiresAt: new Date(expiresAt).toISOString()
+      });
+    }
+    return issued;
+  }
+  revokeLease(leaseId) {
+    const lease = this._leasesById.get(leaseId);
+    if (!lease) return { ok: true, revoked: false, leaseId };
+    lease.revoked = true;
+    this._secretByLeaseId.delete(leaseId);
+    this._recordAudit({
+      action: "LEASE_REVOKED",
+      leaseId,
+      secretName: lease.secretName
+    });
+    return { ok: true, revoked: true, leaseId, secretName: lease.secretName };
+  }
+  revokeAllLeases() {
+    let count = 0;
+    for (const lease of this._leasesById.values()) {
+      if (!lease.revoked) {
+        lease.revoked = true;
+        this._secretByLeaseId.delete(lease.leaseId);
+        count += 1;
+      }
+    }
+    this._recordAudit({ action: "LEASES_REVOKED_ALL", count });
+    return { ok: true, revokedCount: count };
+  }
+  _collectPlaceholders(urlPath, headers, bodyBuf) {
+    const found = /* @__PURE__ */ new Set();
+    const scanText = (text) => {
+      if (!text || !text.includes(PLACEHOLDER_PREFIX)) return;
+      const matches = text.match(PLACEHOLDER_RE);
+      if (matches) {
+        for (const m of matches) found.add(m);
+      }
+    };
+    scanText(urlPath);
+    for (const val of Object.values(headers || {})) {
+      if (Array.isArray(val)) {
+        for (const v of val) scanText(String(v));
+      } else if (val !== void 0) {
+        scanText(String(val));
+      }
+    }
+    if (bodyBuf && bodyBuf.length > 0 && bodyBuf.includes(Buffer.from(PLACEHOLDER_PREFIX, "ascii"))) {
+      scanText(bodyBuf.toString("utf8"));
+    }
+    return [...found];
+  }
+  _evaluateAndSwap({ targetHost, method, urlPath, headers, bodyBuf }) {
+    const placeholders = this._collectPlaceholders(urlPath, headers, bodyBuf);
+    if (placeholders.length === 0) {
+      return {
+        blocked: false,
+        urlPath,
+        headers,
+        bodyBuf,
+        swappedSecrets: []
+      };
+    }
+    const now = Date.now();
+    const swaps = /* @__PURE__ */ new Map();
+    const swappedSecrets = [];
+    const normalizedHost = normalizeTargetHost(targetHost);
+    for (const ph of placeholders) {
+      const leaseId = this._leaseIdByPlaceholder.get(ph);
+      const lease = leaseId ? this._leasesById.get(leaseId) : null;
+      if (!lease) {
+        this._recordAudit({
+          action: "UNKNOWN_PLACEHOLDER",
+          targetHost: normalizedHost,
+          method,
+          path: urlPath.split("?")[0]
+        });
+        return {
+          blocked: true,
+          statusCode: 403,
+          reason: "Unknown or invalidated Secret Vault placeholder token.",
+          targetHost: normalizedHost
+        };
+      }
+      if (lease.revoked) {
+        this._recordAudit({
+          action: "REVOKED_LEASE",
+          leaseId: lease.leaseId,
+          secretName: lease.secretName,
+          targetHost: normalizedHost,
+          method,
+          path: urlPath.split("?")[0]
+        });
+        return {
+          blocked: true,
+          statusCode: 403,
+          reason: `Lease for ${lease.secretName} has been revoked.`,
+          secretName: lease.secretName,
+          targetHost: normalizedHost
+        };
+      }
+      if (lease.expiresAt <= now) {
+        this._secretByLeaseId.delete(lease.leaseId);
+        this._recordAudit({
+          action: "EXPIRED_LEASE",
+          leaseId: lease.leaseId,
+          secretName: lease.secretName,
+          targetHost: normalizedHost,
+          method,
+          path: urlPath.split("?")[0]
+        });
+        return {
+          blocked: true,
+          statusCode: 403,
+          reason: `Lease for ${lease.secretName} has expired.`,
+          secretName: lease.secretName,
+          targetHost: normalizedHost
+        };
+      }
+      if (lease.maxUses != null && lease.uses >= lease.maxUses) {
+        this._secretByLeaseId.delete(lease.leaseId);
+        this._recordAudit({
+          action: "MAX_USES_EXCEEDED",
+          leaseId: lease.leaseId,
+          secretName: lease.secretName,
+          targetHost: normalizedHost,
+          method,
+          path: urlPath.split("?")[0]
+        });
+        return {
+          blocked: true,
+          statusCode: 403,
+          reason: `Lease for ${lease.secretName} exceeded its max use count.`,
+          secretName: lease.secretName,
+          targetHost: normalizedHost
+        };
+      }
+      if (!isHostAllowed(normalizedHost, lease.allowedHosts)) {
+        this._recordAudit({
+          action: "BLOCKED_EXFIL",
+          leaseId: lease.leaseId,
+          secretName: lease.secretName,
+          targetHost: normalizedHost,
+          allowedHosts: lease.allowedHosts,
+          method,
+          path: urlPath.split("?")[0]
+        });
+        if (this.blockExfil) {
+          return {
+            blocked: true,
+            statusCode: 403,
+            reason: `Secret Vault blocked exfiltration of ${lease.secretName} to unauthorized host "${normalizedHost}". Allowed hosts: [${lease.allowedHosts.join(", ")}].`,
+            secretName: lease.secretName,
+            targetHost: normalizedHost,
+            allowedHosts: lease.allowedHosts
+          };
+        }
+        continue;
+      }
+      const realValue = this._secretByLeaseId.get(lease.leaseId);
+      if (!realValue) {
+        return {
+          blocked: true,
+          statusCode: 403,
+          reason: `Lease credential for ${lease.secretName} is no longer available.`,
+          secretName: lease.secretName,
+          targetHost: normalizedHost
+        };
+      }
+      lease.uses += 1;
+      swaps.set(ph, realValue);
+      swappedSecrets.push(realValue);
+      this._recordAudit({
+        action: "ALLOWED_SWAP",
+        leaseId: lease.leaseId,
+        secretName: lease.secretName,
+        targetHost: normalizedHost,
+        method,
+        path: urlPath.split("?")[0]
+      });
+    }
+    if (swaps.size === 0) {
+      return { blocked: false, urlPath, headers, bodyBuf, swappedSecrets: [] };
+    }
+    const replaceAll = (text) => {
+      let out = text;
+      for (const [ph, real] of swaps.entries()) {
+        if (out.includes(ph)) {
+          out = out.split(ph).join(real);
+        }
+      }
+      return out;
+    };
+    const nextUrlPath = replaceAll(urlPath);
+    const nextHeaders = {};
+    for (const [k, v] of Object.entries(headers || {})) {
+      if (Array.isArray(v)) {
+        nextHeaders[k] = v.map((item) => replaceAll(String(item)));
+      } else if (v !== void 0) {
+        nextHeaders[k] = replaceAll(String(v));
+      }
+    }
+    let nextBody = bodyBuf;
+    if (bodyBuf && bodyBuf.length > 0 && bodyBuf.includes(Buffer.from(PLACEHOLDER_PREFIX, "ascii"))) {
+      nextBody = Buffer.from(replaceAll(bodyBuf.toString("utf8")), "utf8");
+    }
+    return {
+      blocked: false,
+      urlPath: nextUrlPath,
+      headers: nextHeaders,
+      bodyBuf: nextBody,
+      swappedSecrets
+    };
+  }
+  async _forwardRequest({ protocol, targetHost, targetPort, req, res }) {
+    let bodyBuf;
+    try {
+      bodyBuf = await readStreamToBuffer(req);
+    } catch (err) {
+      sendJson(res, 413, { error: err.message });
+      return;
+    }
+    let urlPath = req.url || "/";
+    if (protocol === "http:" && (urlPath.startsWith("http://") || urlPath.startsWith("https://"))) {
+      try {
+        const parsed = new URL(urlPath);
+        urlPath = `${parsed.pathname}${parsed.search}`;
+      } catch {
+        sendJson(res, 400, { error: "Invalid proxy request URL." });
+        return;
+      }
+    }
+    const evaluation = this._evaluateAndSwap({
+      targetHost,
+      method: req.method || "GET",
+      urlPath,
+      headers: req.headers,
+      bodyBuf
+    });
+    if (evaluation.blocked) {
+      sendJson(res, evaluation.statusCode || 403, {
+        error: evaluation.reason,
+        secretName: evaluation.secretName || null,
+        targetHost: evaluation.targetHost || targetHost,
+        allowedHosts: evaluation.allowedHosts || null
+      });
+      return;
+    }
+    const defaultPort = protocol === "https:" ? 443 : 80;
+    const hostHeader = targetPort && targetPort !== defaultPort ? `${targetHost}:${targetPort}` : targetHost;
+    const forwardHeaders = sanitizeForwardHeaders(
+      evaluation.headers,
+      hostHeader,
+      evaluation.bodyBuf.length > 0 || ["POST", "PUT", "PATCH"].includes((req.method || "").toUpperCase()) ? evaluation.bodyBuf.length : void 0
+    );
+    const transport = protocol === "https:" ? https : http;
+    const reqOpts = {
+      hostname: targetHost,
+      port: targetPort || defaultPort,
+      method: req.method || "GET",
+      path: evaluation.urlPath,
+      headers: forwardHeaders
+    };
+    if (protocol === "https:") {
+      reqOpts.rejectUnauthorized = this.upstreamRejectUnauthorized;
+      if (this.upstreamCaCert) {
+        reqOpts.ca = this.upstreamCaCert;
+      }
+    }
+    const upstreamReq = transport.request(reqOpts, (upstreamRes) => {
+      const respHeaders = {};
+      for (const [k, v] of Object.entries(upstreamRes.headers || {})) {
+        if (k.toLowerCase() === "transfer-encoding" || k.toLowerCase() === "content-length") continue;
+        if (Array.isArray(v)) {
+          respHeaders[k] = v.map((item) => scrubString(String(item), evaluation.swappedSecrets));
+        } else if (v !== void 0) {
+          respHeaders[k] = scrubString(String(v), evaluation.swappedSecrets);
+        }
+      }
+      if (evaluation.swappedSecrets.length === 0) {
+        if (upstreamRes.headers["content-length"]) {
+          respHeaders["content-length"] = upstreamRes.headers["content-length"];
+        }
+        res.writeHead(upstreamRes.statusCode || 502, respHeaders);
+        upstreamRes.pipe(res);
+        return;
+      }
+      const respChunks = [];
+      upstreamRes.on("data", (chunk) => respChunks.push(chunk));
+      upstreamRes.on("end", () => {
+        const rawResp = Buffer.concat(respChunks);
+        const scrubbed = scrubBuffer(rawResp, evaluation.swappedSecrets);
+        respHeaders["content-length"] = String(scrubbed.length);
+        res.writeHead(upstreamRes.statusCode || 502, respHeaders);
+        res.end(scrubbed);
+      });
+      upstreamRes.on("error", (err) => {
+        if (!res.headersSent) {
+          sendJson(res, 502, { error: `Upstream response error: ${err.message}` });
+        } else {
+          res.destroy(err);
+        }
+      });
+    });
+    upstreamReq.on("error", (err) => {
+      if (!res.headersSent) {
+        sendJson(res, 502, { error: `Upstream connection failed: ${err.message}` });
+      }
+    });
+    if (evaluation.bodyBuf.length > 0) {
+      upstreamReq.write(evaluation.bodyBuf);
+    }
+    upstreamReq.end();
+  }
+  _handleConnect(req, clientSocket, head) {
+    const rawAuthority = String(req.url || "");
+    let targetHost = "";
+    let targetPort = 443;
+    if (rawAuthority.startsWith("[")) {
+      const endBracket = rawAuthority.indexOf("]");
+      targetHost = rawAuthority.slice(1, endBracket);
+      const portPart = rawAuthority.slice(endBracket + 2);
+      if (portPart) targetPort = Number(portPart) || 443;
+    } else {
+      const lastColon = rawAuthority.lastIndexOf(":");
+      if (lastColon > -1) {
+        targetHost = rawAuthority.slice(0, lastColon);
+        targetPort = Number(rawAuthority.slice(lastColon + 1)) || 443;
+      } else {
+        targetHost = rawAuthority;
+      }
+    }
+    targetHost = normalizeTargetHost(targetHost);
+    if (!targetHost) {
+      clientSocket.write("HTTP/1.1 400 Bad Request\r\n\r\n");
+      clientSocket.destroy();
+      return;
+    }
+    let leaf;
+    try {
+      leaf = this.ca.getLeafCertForHost(targetHost);
+    } catch (err) {
+      clientSocket.write(`HTTP/1.1 502 Bad Gateway\r
+\r
+CA signing error: ${err.message}`);
+      clientSocket.destroy();
+      return;
+    }
+    clientSocket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+    if (head && head.length > 0) {
+      clientSocket.unshift(head);
+    }
+    const secureContext = tls.createSecureContext({
+      key: leaf.key,
+      cert: leaf.cert
+    });
+    const tlsSocket = new tls.TLSSocket(clientSocket, {
+      isServer: true,
+      secureContext,
+      ALPNProtocols: ["http/1.1"]
+    });
+    tlsSocket._svTargetHost = targetHost;
+    tlsSocket._svTargetPort = targetPort;
+    tlsSocket.on("error", () => {
+      tlsSocket.destroy();
+    });
+    tlsSocket.once("secure", () => {
+      this._mitmHttpServer.emit("connection", tlsSocket);
+    });
+  }
+  _checkAdminAuth(req) {
+    if (!this.adminToken) return true;
+    const auth = String(req.headers.authorization || "");
+    const expected = `Bearer ${this.adminToken}`;
+    const a = Buffer.from(auth, "utf8");
+    const b = Buffer.from(expected, "utf8");
+    return a.length === b.length && crypto4.timingSafeEqual(a, b);
+  }
+  async _handleControlRequest(req, res) {
+    const url = new URL(req.url || "/", "http://127.0.0.1");
+    const method = (req.method || "GET").toUpperCase();
+    const pathname = url.pathname;
+    try {
+      if (method === "GET" && pathname === "/health") {
+        const proxyAddr = this._proxyServer?.address();
+        sendJson(res, 200, {
+          ok: true,
+          proxyHost: this.proxyHost,
+          proxyPort: typeof proxyAddr === "object" && proxyAddr ? proxyAddr.port : null,
+          caCertPath: this.ca.caCertPath,
+          totp: this.store.getTotpStatus(),
+          activeLeaseCount: this.listLeases().filter((l) => l.active).length
+        });
+        return;
+      }
+      if (method === "GET" && pathname === "/ca.crt") {
+        const pem = this.ca.getCaCertPem();
+        res.writeHead(200, {
+          "content-type": "application/x-pem-file",
+          "content-length": Buffer.byteLength(pem),
+          "cache-control": "no-store"
+        });
+        res.end(pem);
+        return;
+      }
+      if (method === "GET" && pathname === "/secrets") {
+        sendJson(res, 200, {
+          secrets: this.store.listMetadata(),
+          totp: this.store.getTotpStatus()
+        });
+        return;
+      }
+      if (method === "GET" && pathname === "/leases") {
+        sendJson(res, 200, { leases: this.listLeases() });
+        return;
+      }
+      if (method === "GET" && pathname === "/audit") {
+        const limit = Number(url.searchParams.get("limit") || 100);
+        sendJson(res, 200, { audit: this.getAuditLog(limit) });
+        return;
+      }
+      if (method === "POST" && pathname === "/leases") {
+        const body = await readJsonBody(req);
+        const leases = this.issueLeases({
+          secrets: body.secrets,
+          ttlSeconds: body.ttlSeconds,
+          allowedHosts: body.allowedHosts,
+          maxUses: body.maxUses
+        });
+        const proxyAddr = this._proxyServer?.address();
+        const proxyPort = typeof proxyAddr === "object" && proxyAddr ? proxyAddr.port : this.proxyPort;
+        sendJson(res, 200, {
+          ok: true,
+          leases,
+          proxyUrl: `http://${this.proxyHost}:${proxyPort}`,
+          caCertPath: this.ca.caCertPath
+        });
+        return;
+      }
+      if (method === "POST" && pathname === "/leases/revoke-all") {
+        sendJson(res, 200, this.revokeAllLeases());
+        return;
+      }
+      if (method === "DELETE" && pathname.startsWith("/leases/")) {
+        const leaseId = decodeURIComponent(pathname.slice("/leases/".length));
+        sendJson(res, 200, this.revokeLease(leaseId));
+        return;
+      }
+      if (pathname.startsWith("/admin/")) {
+        if (!this._checkAdminAuth(req)) {
+          sendJson(res, 401, { error: "Unauthorized: valid admin bearer token required." });
+          return;
+        }
+        const body = method === "GET" ? {} : await readJsonBody(req);
+        if (method === "POST" && pathname === "/admin/secrets") {
+          const saved = this.store.save(body.name, body.value, body.description || "", {
+            allowedHosts: body.allowedHosts,
+            totpCode: body.totpCode
+          });
+          sendJson(res, 200, { ok: true, saved, secrets: this.store.listMetadata() });
+          return;
+        }
+        if (method === "PATCH" && pathname.startsWith("/admin/secrets/") && pathname.endsWith("/policy")) {
+          const name = decodeURIComponent(
+            pathname.slice("/admin/secrets/".length, pathname.length - "/policy".length)
+          );
+          const updated = this.store.updatePolicy(name, {
+            allowedHosts: body.allowedHosts,
+            description: body.description,
+            totpCode: body.totpCode
+          });
+          sendJson(res, 200, { ok: true, updated, secrets: this.store.listMetadata() });
+          return;
+        }
+        if (method === "DELETE" && pathname.startsWith("/admin/secrets/")) {
+          const name = decodeURIComponent(pathname.slice("/admin/secrets/".length));
+          const removed = this.store.remove(name, { totpCode: body.totpCode });
+          sendJson(res, 200, { ok: true, removed, secrets: this.store.listMetadata() });
+          return;
+        }
+        if (method === "POST" && pathname === "/admin/totp/setup") {
+          const setup = this.store.createTotpSetup(body.account || "VaultAdmin");
+          sendJson(res, 200, { ok: true, ...setup });
+          return;
+        }
+        if (method === "POST" && pathname === "/admin/totp/enable") {
+          const enabled = this.store.enableTotp(body.secretBase32, body.code);
+          sendJson(res, 200, enabled);
+          return;
+        }
+        if (method === "POST" && pathname === "/admin/totp/disable") {
+          const disabled = this.store.disableTotp(body.code);
+          sendJson(res, 200, disabled);
+          return;
+        }
+      }
+      sendJson(res, 404, { error: "Not found" });
+    } catch (err) {
+      sendJson(res, 400, { error: err?.message || "Request failed" });
+    }
+  }
+  async start() {
+    this._mitmHttpServer = http.createServer((req, res) => {
+      const targetHost = req.socket?._svTargetHost || "";
+      const targetPort = req.socket?._svTargetPort || 443;
+      this._forwardRequest({
+        protocol: "https:",
+        targetHost,
+        targetPort,
+        req,
+        res
+      }).catch((err) => {
+        if (!res.headersSent) {
+          sendJson(res, 502, { error: err?.message || "Proxy error" });
+        }
+      });
+    });
+    this._proxyServer = http.createServer((req, res) => {
+      let targetHost = "";
+      let targetPort = 80;
+      try {
+        const parsed = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
+        targetHost = normalizeTargetHost(parsed.hostname);
+        targetPort = parsed.port ? Number(parsed.port) : 80;
+      } catch {
+        sendJson(res, 400, { error: "Invalid HTTP proxy request." });
+        return;
+      }
+      this._forwardRequest({
+        protocol: "http:",
+        targetHost,
+        targetPort,
+        req,
+        res
+      }).catch((err) => {
+        if (!res.headersSent) {
+          sendJson(res, 502, { error: err?.message || "Proxy error" });
+        }
+      });
+    });
+    this._proxyServer.on("connect", (req, clientSocket, head) => {
+      this._handleConnect(req, clientSocket, head);
+    });
+    await new Promise((resolve, reject) => {
+      this._proxyServer.once("error", reject);
+      this._proxyServer.listen(this.proxyPort, this.proxyHost, () => {
+        this._proxyServer.off("error", reject);
+        resolve();
+      });
+    });
+    const proxyAddr = this._proxyServer.address();
+    const resolvedProxyPort = typeof proxyAddr === "object" && proxyAddr ? proxyAddr.port : this.proxyPort;
+    let resolvedControlPort = null;
+    if (this.controlPort !== null || this.controlSocketPath) {
+      this._controlServer = http.createServer((req, res) => {
+        this._handleControlRequest(req, res);
+      });
+      await new Promise((resolve, reject) => {
+        this._controlServer.once("error", reject);
+        if (this.controlSocketPath) {
+          if (fs3.existsSync(this.controlSocketPath)) {
+            fs3.rmSync(this.controlSocketPath, { force: true });
+          }
+          this._controlServer.listen(this.controlSocketPath, () => {
+            this._controlServer.off("error", reject);
+            resolve();
+          });
+        } else {
+          this._controlServer.listen(this.controlPort, this.controlHost, () => {
+            this._controlServer.off("error", reject);
+            resolve();
+          });
+        }
+      });
+      const ctrlAddr = this._controlServer.address();
+      if (typeof ctrlAddr === "object" && ctrlAddr) {
+        resolvedControlPort = ctrlAddr.port;
+      }
+    }
+    return {
+      proxyHost: this.proxyHost,
+      proxyPort: resolvedProxyPort,
+      proxyUrl: `http://${this.proxyHost}:${resolvedProxyPort}`,
+      controlHost: this.controlHost,
+      controlPort: resolvedControlPort,
+      controlUrl: resolvedControlPort ? `http://${this.controlHost}:${resolvedControlPort}` : null,
+      controlSocketPath: this.controlSocketPath,
+      caCertPath: this.ca.caCertPath
+    };
+  }
+  async stop() {
+    this.revokeAllLeases();
+    const closeServer = (srv) => new Promise((resolve) => {
+      if (!srv) return resolve();
+      srv.close(() => resolve());
+      if (typeof srv.closeAllConnections === "function") {
+        srv.closeAllConnections();
+      }
+    });
+    await Promise.all([closeServer(this._proxyServer), closeServer(this._controlServer)]);
+    this._proxyServer = null;
+    this._controlServer = null;
+    this._mitmHttpServer = null;
+  }
+};
+
+// src/daemon-entry.mjs
+function parseArgs(argv) {
+  const opts2 = {
+    dataDir: process.env.SECRET_VAULT_DATA_DIR || "",
+    proxyHost: process.env.SECRET_VAULT_PROXY_HOST || "127.0.0.1",
+    proxyPort: Number(process.env.SECRET_VAULT_PROXY_PORT || 48123),
+    controlHost: process.env.SECRET_VAULT_CONTROL_HOST || "127.0.0.1",
+    controlPort: Number(process.env.SECRET_VAULT_CONTROL_PORT || 48124),
+    defaultTtlSeconds: Number(process.env.SECRET_VAULT_DEFAULT_TTL || 900),
+    blockExfil: process.env.SECRET_VAULT_BLOCK_EXFIL !== "0",
+    adminToken: process.env.SECRET_VAULT_ADMIN_TOKEN || null,
+    caExportPath: process.env.SECRET_VAULT_CA_EXPORT_PATH || ""
+  };
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === "--data-dir") opts2.dataDir = argv[++i];
+    else if (arg.startsWith("--data-dir=")) opts2.dataDir = arg.slice("--data-dir=".length);
+    else if (arg === "--proxy-host") opts2.proxyHost = argv[++i];
+    else if (arg.startsWith("--proxy-host=")) opts2.proxyHost = arg.slice("--proxy-host=".length);
+    else if (arg === "--proxy-port") opts2.proxyPort = Number(argv[++i]);
+    else if (arg.startsWith("--proxy-port=")) opts2.proxyPort = Number(arg.slice("--proxy-port=".length));
+    else if (arg === "--control-host") opts2.controlHost = argv[++i];
+    else if (arg.startsWith("--control-host=")) opts2.controlHost = arg.slice("--control-host=".length);
+    else if (arg === "--control-port") opts2.controlPort = Number(argv[++i]);
+    else if (arg.startsWith("--control-port=")) opts2.controlPort = Number(arg.slice("--control-port=".length));
+    else if (arg === "--ttl") opts2.defaultTtlSeconds = Number(argv[++i]);
+    else if (arg.startsWith("--ttl=")) opts2.defaultTtlSeconds = Number(arg.slice("--ttl=".length));
+    else if (arg === "--passthrough-dummy") opts2.blockExfil = false;
+    else if (arg === "--ca-export") opts2.caExportPath = argv[++i];
+    else if (arg.startsWith("--ca-export=")) opts2.caExportPath = arg.slice("--ca-export=".length);
+    else if (arg === "--help" || arg === "-h") {
+      console.error(
+        "Usage: secret-vault-daemon [--data-dir DIR] [--proxy-port 48123] [--control-port 48124] [--ttl 900] [--passthrough-dummy] [--ca-export PATH]"
+      );
+      process.exit(0);
+    }
+  }
+  return opts2;
+}
+var opts = parseArgs(process.argv.slice(2));
+var daemon = new SecretVaultProxyDaemon({
+  dataDir: opts.dataDir,
+  proxyHost: opts.proxyHost,
+  proxyPort: opts.proxyPort,
+  controlHost: opts.controlHost,
+  controlPort: opts.controlPort,
+  defaultTtlSeconds: opts.defaultTtlSeconds,
+  blockExfil: opts.blockExfil,
+  adminToken: opts.adminToken
+});
+var info = await daemon.start();
+if (opts.caExportPath) {
+  try {
+    fs4.mkdirSync(path4.dirname(opts.caExportPath), { recursive: true, mode: 493 });
+    fs4.writeFileSync(opts.caExportPath, daemon.ca.getCaCertPem(), { mode: 420 });
+    fs4.chmodSync(opts.caExportPath, 420);
+  } catch (err) {
+    console.error(`Warning: failed to export CA cert to ${opts.caExportPath}: ${err.message}`);
+  }
+}
+try {
+  const runtimeDir = path4.join(os3.homedir(), ".config", "antigravity-secret-vault");
+  if (fs4.existsSync(runtimeDir)) {
+    const infoPath = path4.join(runtimeDir, "daemon.json");
+    fs4.writeFileSync(
+      infoPath,
+      JSON.stringify(
+        {
+          pid: process.pid,
+          proxyUrl: info.proxyUrl,
+          controlUrl: info.controlUrl,
+          caCertPath: opts.caExportPath || info.caCertPath,
+          startedAt: (/* @__PURE__ */ new Date()).toISOString()
+        },
+        null,
+        2
+      ) + "\n",
+      { mode: 384 }
+    );
+  }
+} catch {
+}
+console.log(
+  JSON.stringify({
+    ok: true,
+    service: "secret-vault-daemon",
+    proxyUrl: info.proxyUrl,
+    controlUrl: info.controlUrl,
+    caCertPath: opts.caExportPath || info.caCertPath
+  })
+);
+var shutdown = async () => {
+  await daemon.stop();
+  process.exit(0);
+};
+process.on("SIGINT", shutdown);
+process.on("SIGTERM", shutdown);

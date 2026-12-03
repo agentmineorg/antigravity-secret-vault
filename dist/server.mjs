@@ -7253,6 +7253,7 @@ var require_dist = __commonJS({
 
 // src/server.mjs
 import fs2 from "node:fs";
+import os2 from "node:os";
 import path2 from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -21565,16 +21566,240 @@ var StdioServerTransport = class {
   }
 };
 
+// src/host-policy.mjs
+var EXACT_HOST_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$/;
+var IPV4_RE = /^(?:\d{1,3}\.){3}\d{1,3}$/;
+var KNOWN_PROVIDER_HOSTS = Object.freeze({
+  OPENAI_API_KEY: ["api.openai.com"],
+  OPENAI_KEY: ["api.openai.com"],
+  GEMINI_API_KEY: ["generativelanguage.googleapis.com"],
+  GOOGLE_API_KEY: ["generativelanguage.googleapis.com"],
+  ANTHROPIC_API_KEY: ["api.anthropic.com"],
+  CLAUDE_API_KEY: ["api.anthropic.com"],
+  CLOUDFLARE_API_TOKEN: ["api.cloudflare.com"],
+  CLOUDFLARE_API_KEY: ["api.cloudflare.com"],
+  CLOUDFLARE_FOCALIS_API_KEY: ["api.cloudflare.com"],
+  CF_API_TOKEN: ["api.cloudflare.com"],
+  GITHUB_TOKEN: ["api.github.com", "uploads.github.com"],
+  GH_TOKEN: ["api.github.com", "uploads.github.com"],
+  STRIPE_API_KEY: ["api.stripe.com"],
+  STRIPE_SECRET_KEY: ["api.stripe.com"],
+  ELEVENLABS_API_KEY: ["api.elevenlabs.io"],
+  FAL_KEY: ["fal.run", "queue.fal.run", "*.fal.run"],
+  FAL_API_KEY: ["fal.run", "queue.fal.run", "*.fal.run"],
+  REPLICATE_API_TOKEN: ["api.replicate.com"],
+  GROQ_API_KEY: ["api.groq.com"],
+  OPENROUTER_API_KEY: ["openrouter.ai"],
+  RESEND_API_KEY: ["api.resend.com"],
+  XAI_API_KEY: ["api.x.ai"],
+  PERPLEXITY_API_KEY: ["api.perplexity.ai"],
+  SLACK_BOT_TOKEN: ["slack.com", "*.slack.com"],
+  SLACK_TOKEN: ["slack.com", "*.slack.com"],
+  NOTION_API_KEY: ["api.notion.com"],
+  NOTION_TOKEN: ["api.notion.com"],
+  VERCEL_TOKEN: ["api.vercel.com"],
+  NETLIFY_AUTH_TOKEN: ["api.netlify.com"],
+  TELEGRAM_BOT_TOKEN: ["api.telegram.org"],
+  DISCORD_BOT_TOKEN: ["discord.com"],
+  HF_TOKEN: ["huggingface.co", "*.huggingface.co"],
+  HUGGINGFACE_TOKEN: ["huggingface.co", "*.huggingface.co"],
+  SUPABASE_SERVICE_ROLE_KEY: ["*.supabase.co"],
+  SUPABASE_ANON_KEY: ["*.supabase.co"]
+});
+function suggestAllowedHosts(secretName) {
+  const key = String(secretName ?? "").trim().toUpperCase();
+  if (!key) return [];
+  if (KNOWN_PROVIDER_HOSTS[key]) {
+    return [...KNOWN_PROVIDER_HOSTS[key]];
+  }
+  if (key.includes("OPENAI")) return ["api.openai.com"];
+  if (key.includes("ANTHROPIC") || key.includes("CLAUDE")) return ["api.anthropic.com"];
+  if (key.includes("GEMINI")) return ["generativelanguage.googleapis.com"];
+  if (key.includes("CLOUDFLARE")) return ["api.cloudflare.com"];
+  if (key.includes("GITHUB")) return ["api.github.com"];
+  if (key.includes("STRIPE")) return ["api.stripe.com"];
+  if (key.includes("SUPABASE")) return ["*.supabase.co"];
+  if (key.includes("ELEVENLABS")) return ["api.elevenlabs.io"];
+  if (key.includes("OPENROUTER")) return ["openrouter.ai"];
+  if (key.includes("RESEND")) return ["api.resend.com"];
+  if (key.includes("VERCEL")) return ["api.vercel.com"];
+  if (key.includes("NETLIFY")) return ["api.netlify.com"];
+  return [];
+}
+function normalizeHostPattern(raw) {
+  let s = String(raw ?? "").trim().toLowerCase();
+  if (!s) return null;
+  if (/\s|@/.test(s)) {
+    throw new Error(`Invalid allowed host pattern "${raw}".`);
+  }
+  if (s.startsWith("https://") || s.startsWith("http://")) {
+    try {
+      const u = new URL(s);
+      s = u.hostname.toLowerCase();
+    } catch {
+      throw new Error(`Invalid allowed host URL "${raw}".`);
+    }
+  } else {
+    s = s.split("/")[0];
+    if (s.startsWith("[") && s.includes("]")) {
+      s = s.slice(1, s.indexOf("]"));
+    } else if (s.includes(":")) {
+      s = s.split(":")[0];
+    }
+  }
+  s = s.replace(/\.$/, "");
+  if (!s) return null;
+  if (s.startsWith("*.")) {
+    const suffix = s.slice(2);
+    if (!suffix.includes(".") || !EXACT_HOST_RE.test(suffix) || IPV4_RE.test(suffix)) {
+      throw new Error(
+        `Wildcard host "${raw}" is too broad or invalid. Use at least two labels like "*.openai.com".`
+      );
+    }
+    return `*.${suffix}`;
+  }
+  if (s.includes("*")) {
+    throw new Error(`Invalid wildcard syntax in "${raw}". Only leading "*." is supported.`);
+  }
+  if (s === "::1") return "::1";
+  if (IPV4_RE.test(s)) {
+    const octets = s.split(".").map(Number);
+    if (octets.some((n) => Number.isNaN(n) || n < 0 || n > 255)) {
+      throw new Error(`Invalid IPv4 host "${raw}".`);
+    }
+    return s;
+  }
+  if (!EXACT_HOST_RE.test(s)) {
+    throw new Error(`Invalid host pattern "${raw}".`);
+  }
+  return s;
+}
+function normalizeHostList(input) {
+  if (input === void 0 || input === null) return [];
+  const rawItems = Array.isArray(input) ? input : String(input).split(/[\n,;]+/).map((x) => x.trim());
+  const seen = /* @__PURE__ */ new Set();
+  const result = [];
+  for (const item of rawItems) {
+    if (!item || !String(item).trim()) continue;
+    const norm = normalizeHostPattern(item);
+    if (norm && !seen.has(norm)) {
+      seen.add(norm);
+      result.push(norm);
+    }
+  }
+  return result;
+}
+
 // src/vault-store.mjs
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import crypto2 from "node:crypto";
+
+// src/totp.mjs
 import crypto from "node:crypto";
+var BASE32_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+function base32Encode(buf) {
+  const bytes = Buffer.isBuffer(buf) ? buf : Buffer.from(buf);
+  let bits = 0;
+  let value = 0;
+  let output = "";
+  for (const byte of bytes) {
+    value = value << 8 | byte;
+    bits += 8;
+    while (bits >= 5) {
+      output += BASE32_ALPHABET[value >>> bits - 5 & 31];
+      bits -= 5;
+    }
+  }
+  if (bits > 0) {
+    output += BASE32_ALPHABET[value << 5 - bits & 31];
+  }
+  return output;
+}
+function base32Decode(str) {
+  const clean = String(str ?? "").toUpperCase().replace(/[\s=-]+/g, "");
+  let bits = 0;
+  let value = 0;
+  const out = [];
+  for (const ch of clean) {
+    const idx = BASE32_ALPHABET.indexOf(ch);
+    if (idx === -1) {
+      throw new Error(`Invalid Base32 character: "${ch}"`);
+    }
+    value = value << 5 | idx;
+    bits += 5;
+    if (bits >= 8) {
+      out.push(value >>> bits - 8 & 255);
+      bits -= 8;
+    }
+  }
+  return Buffer.from(out);
+}
+function generateTotpSecret(byteLength = 20) {
+  return base32Encode(crypto.randomBytes(byteLength));
+}
+function buildOtpAuthUri({
+  secret,
+  account = "VaultAdmin",
+  issuer = "Antigravity Secret Vault",
+  digits = 6,
+  period = 30
+}) {
+  const cleanSecret = String(secret ?? "").toUpperCase().replace(/\s+/g, "");
+  const label = `${encodeURIComponent(issuer)}:${encodeURIComponent(account)}`;
+  const params = new URLSearchParams({
+    secret: cleanSecret,
+    issuer,
+    algorithm: "SHA1",
+    digits: String(digits),
+    period: String(period)
+  });
+  return `otpauth://totp/${label}?${params.toString()}`;
+}
+function generateHotpCode(secretBase32, counter, digits = 6) {
+  const key = base32Decode(secretBase32);
+  const counterBuf = Buffer.alloc(8);
+  const big = BigInt(counter);
+  counterBuf.writeBigUInt64BE(big, 0);
+  const hmac = crypto.createHmac("sha1", key).update(counterBuf).digest();
+  const offset = hmac[hmac.length - 1] & 15;
+  const binary = (hmac[offset] & 127) << 24 | (hmac[offset + 1] & 255) << 16 | (hmac[offset + 2] & 255) << 8 | hmac[offset + 3] & 255;
+  const otp = binary % 10 ** digits;
+  return String(otp).padStart(digits, "0");
+}
+function getTimeStep(timestampMs = Date.now(), stepSeconds = 30) {
+  return Math.floor(timestampMs / 1e3 / stepSeconds);
+}
+function verifyTotpCode(secretBase32, rawCode, { timestampMs = Date.now(), stepSeconds = 30, digits = 6, window = 1, lastUsedStep = -1 } = {}) {
+  const code = String(rawCode ?? "").replace(/[\s-]+/g, "");
+  if (!new RegExp(`^\\d{${digits}}$`).test(code)) {
+    return { valid: false, matchedStep: -1, reason: "invalid_format" };
+  }
+  const currentStep = getTimeStep(timestampMs, stepSeconds);
+  const codeBuf = Buffer.from(code, "utf8");
+  for (let delta = -window; delta <= window; delta++) {
+    const candidateStep = currentStep + delta;
+    if (candidateStep < 0) continue;
+    const expected = generateHotpCode(secretBase32, candidateStep, digits);
+    const expectedBuf = Buffer.from(expected, "utf8");
+    if (expectedBuf.length === codeBuf.length && crypto.timingSafeEqual(expectedBuf, codeBuf)) {
+      if (candidateStep <= lastUsedStep) {
+        return { valid: false, matchedStep: candidateStep, reason: "replayed" };
+      }
+      return { valid: true, matchedStep: candidateStep, reason: "ok" };
+    }
+  }
+  return { valid: false, matchedStep: -1, reason: "mismatch" };
+}
+
+// src/vault-store.mjs
 var SECRET_NAME_RE = /^[A-Z][A-Z0-9_]{0,127}$/;
 var VAULT_VERSION = 2;
 var VAULT_CIPHER = "aes-256-gcm";
 var ENCRYPTED_PREFIX = "v2:aes-256-gcm:";
 var AAD_PREFIX = "antigravity-secret-vault:v2:";
+var TOTP_AAD_LABEL = "__TOTP_SECRET__";
 var POINTER_DIR = path.join(os.homedir(), ".config", "antigravity-secret-vault");
 var POINTER_FILE = path.join(POINTER_DIR, "active-vault-path");
 var DEFAULT_DATA_DIR = path.join(POINTER_DIR, "data");
@@ -21614,7 +21839,7 @@ function deriveKeyFromRawInput(raw) {
     return Buffer.from(trimmed, "hex");
   }
   return Buffer.from(
-    crypto.hkdfSync(
+    crypto2.hkdfSync(
       "sha256",
       Buffer.from(trimmed, "utf8"),
       Buffer.from("antigravity-secret-vault:salt:v2", "utf8"),
@@ -21624,7 +21849,7 @@ function deriveKeyFromRawInput(raw) {
   );
 }
 function computeKeyId(keyBuf) {
-  return crypto.createHash("sha256").update(keyBuf).digest("hex").slice(0, 8);
+  return crypto2.createHash("sha256").update(keyBuf).digest("hex").slice(0, 8);
 }
 function resolveKeyFilePath(vaultPath) {
   const explicitKeyPath = process.env.SECRET_VAULT_KEY_PATH && process.env.SECRET_VAULT_KEY_PATH.trim();
@@ -21656,8 +21881,8 @@ function loadOrCreateMasterKey(vaultPath, { createIfMissing = true } = {}) {
   }
   const keyDir = path.dirname(keyPath);
   ensurePrivateDir(keyDir);
-  const keyBuf = crypto.randomBytes(32);
-  const tmpKeyPath = path.join(keyDir, `.key.${crypto.randomBytes(6).toString("hex")}.tmp`);
+  const keyBuf = crypto2.randomBytes(32);
+  const tmpKeyPath = path.join(keyDir, `.key.${crypto2.randomBytes(6).toString("hex")}.tmp`);
   fs.writeFileSync(tmpKeyPath, `${keyBuf.toString("hex")}
 `, { mode: 384 });
   try {
@@ -21671,14 +21896,40 @@ function loadOrCreateMasterKey(vaultPath, { createIfMissing = true } = {}) {
   }
   return keyBuf;
 }
-function encryptSecretValue(plaintext, name, keyBuf) {
-  const cleanName = validateSecretName(normalizeSecretName(name));
-  const iv = crypto.randomBytes(12);
-  const cipher = crypto.createCipheriv(VAULT_CIPHER, keyBuf, iv);
-  cipher.setAAD(Buffer.from(`${AAD_PREFIX}${cleanName}`, "utf8"));
+function encryptPayloadWithAad(plaintext, aadLabel, keyBuf) {
+  const iv = crypto2.randomBytes(12);
+  const cipher = crypto2.createCipheriv(VAULT_CIPHER, keyBuf, iv);
+  cipher.setAAD(Buffer.from(`${AAD_PREFIX}${aadLabel}`, "utf8"));
   const ct = Buffer.concat([cipher.update(String(plaintext), "utf8"), cipher.final()]);
   const tag = cipher.getAuthTag();
   return `${ENCRYPTED_PREFIX}${iv.toString("hex")}:${tag.toString("hex")}:${ct.toString("hex")}`;
+}
+function decryptPayloadWithAad(encryptedPayload, aadLabel, keyBuf) {
+  const str = String(encryptedPayload ?? "");
+  if (!str.startsWith(ENCRYPTED_PREFIX)) {
+    throw new Error(`Unsupported encrypted payload format for ${aadLabel}.`);
+  }
+  const rest = str.slice(ENCRYPTED_PREFIX.length);
+  const parts = rest.split(":");
+  if (parts.length !== 3) {
+    throw new Error(`Malformed encrypted payload for ${aadLabel}.`);
+  }
+  const [ivHex, tagHex, ctHex] = parts;
+  const iv = Buffer.from(ivHex, "hex");
+  const tag = Buffer.from(tagHex, "hex");
+  const ct = Buffer.from(ctHex, "hex");
+  if (iv.length !== 12 || tag.length !== 16) {
+    throw new Error(`Invalid AES-256-GCM parameters for ${aadLabel}.`);
+  }
+  const decipher = crypto2.createDecipheriv(VAULT_CIPHER, keyBuf, iv);
+  decipher.setAAD(Buffer.from(`${AAD_PREFIX}${aadLabel}`, "utf8"));
+  decipher.setAuthTag(tag);
+  const pt = Buffer.concat([decipher.update(ct), decipher.final()]);
+  return pt.toString("utf8");
+}
+function encryptSecretValue(plaintext, name, keyBuf) {
+  const cleanName = validateSecretName(normalizeSecretName(name));
+  return encryptPayloadWithAad(plaintext, cleanName, keyBuf);
 }
 function resolveVaultFile(dataDirArg) {
   const dir = dataDirArg && String(dataDirArg).trim() ? String(dataDirArg).trim() : DEFAULT_DATA_DIR;
@@ -21695,28 +21946,36 @@ function resolveVaultFile(dataDirArg) {
 }
 function readRawVault(vaultPath) {
   if (!fs.existsSync(vaultPath)) {
-    return { version: VAULT_VERSION, cipher: VAULT_CIPHER, keyId: null, secrets: {} };
+    return { version: VAULT_VERSION, cipher: VAULT_CIPHER, keyId: null, security: {}, secrets: {} };
   }
   const text = fs.readFileSync(vaultPath, "utf8");
   if (!text.trim()) {
-    return { version: VAULT_VERSION, cipher: VAULT_CIPHER, keyId: null, secrets: {} };
+    return { version: VAULT_VERSION, cipher: VAULT_CIPHER, keyId: null, security: {}, secrets: {} };
   }
   const parsed = JSON.parse(text);
   if (!parsed || typeof parsed !== "object" || typeof parsed.secrets !== "object") {
-    return { version: VAULT_VERSION, cipher: VAULT_CIPHER, keyId: null, secrets: {} };
+    return { version: VAULT_VERSION, cipher: VAULT_CIPHER, keyId: null, security: {}, secrets: {} };
   }
   return {
     version: parsed.version || 1,
     cipher: parsed.cipher || null,
     keyId: parsed.keyId || null,
+    security: parsed.security && typeof parsed.security === "object" ? parsed.security : {},
     secrets: parsed.secrets
   };
 }
 function writeRawVault(vaultPath, data) {
   const dir = path.dirname(vaultPath);
   ensurePrivateDir(dir);
-  const tmpPath = path.join(dir, `.vault.${crypto.randomBytes(6).toString("hex")}.tmp`);
-  fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2) + "\n", { mode: 384 });
+  const payload = {
+    version: data.version || VAULT_VERSION,
+    cipher: data.cipher || VAULT_CIPHER,
+    keyId: data.keyId || null,
+    ...data.security && Object.keys(data.security).length > 0 ? { security: data.security } : {},
+    secrets: data.secrets || {}
+  };
+  const tmpPath = path.join(dir, `.vault.${crypto2.randomBytes(6).toString("hex")}.tmp`);
+  fs.writeFileSync(tmpPath, JSON.stringify(payload, null, 2) + "\n", { mode: 384 });
   try {
     fs.chmodSync(tmpPath, 384);
   } catch {
@@ -21727,12 +21986,14 @@ function writeRawVault(vaultPath, data) {
   } catch {
   }
 }
-function buildEncryptedEntry(name, cleanValue, description, updatedAt, keyBuf) {
+function buildEncryptedEntry(name, cleanValue, description, updatedAt, keyBuf, allowedHosts = []) {
+  const normalizedHosts = normalizeHostList(allowedHosts);
   return {
     encrypted: encryptSecretValue(cleanValue, name, keyBuf),
     masked: maskSecret(cleanValue),
     length: cleanValue.length,
     description: String(description ?? "").trim(),
+    allowedHosts: normalizedHosts,
     updatedAt
   };
 }
@@ -21762,7 +22023,8 @@ function migrateVaultToEncrypted(vaultPath) {
           cleanVal,
           entry.description || "",
           entry.updatedAt || (/* @__PURE__ */ new Date()).toISOString(),
-          keyBuf
+          keyBuf,
+          entry.allowedHosts || []
         );
         migratedCount += 1;
         needsWrite = true;
@@ -21774,6 +22036,7 @@ function migrateVaultToEncrypted(vaultPath) {
       version: VAULT_VERSION,
       cipher: VAULT_CIPHER,
       keyId: data.keyId || keyId,
+      security: data.security || {},
       secrets: nextSecrets
     });
   }
@@ -21788,11 +22051,14 @@ function extractEntryMetadata(name, entry) {
   const hasEncrypted = Boolean(entry && typeof entry.encrypted === "string" && entry.encrypted.startsWith(ENCRYPTED_PREFIX));
   const hasPlain = Boolean(entry && typeof entry.value === "string" && entry.value.length > 0);
   if (!hasEncrypted && !hasPlain) return null;
+  const allowedHosts = Array.isArray(entry.allowedHosts) ? entry.allowedHosts : [];
   return {
     name,
     description: entry.description || "",
     masked: hasEncrypted ? entry.masked || "\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022" : maskSecret(entry.value),
     length: hasEncrypted ? Number(entry.length || 0) : String(entry.value ?? "").length,
+    allowedHosts,
+    suggestedHosts: suggestAllowedHosts(name),
     updatedAt: entry.updatedAt || null,
     encrypted: hasEncrypted
   };
@@ -21816,22 +22082,150 @@ var SecretVaultStore = class {
     const data = readRawVault(this.vaultPath);
     const meta = extractEntryMetadata(name, data.secrets[name]);
     if (!meta) {
-      return { exists: false, name, masked: null, description: "", updatedAt: null, encrypted: false };
+      return {
+        exists: false,
+        name,
+        masked: null,
+        description: "",
+        allowedHosts: [],
+        suggestedHosts: suggestAllowedHosts(name),
+        updatedAt: null,
+        encrypted: false
+      };
     }
     return {
       exists: true,
       name,
       masked: meta.masked,
       description: meta.description,
+      allowedHosts: meta.allowedHosts,
+      suggestedHosts: meta.suggestedHosts,
       updatedAt: meta.updatedAt,
       encrypted: meta.encrypted
     };
   }
-  save(rawName, value, description = "") {
+  getTotpStatus() {
+    const data = readRawVault(this.vaultPath);
+    const totp = data.security?.totp;
+    return {
+      enabled: Boolean(totp?.enabled && totp?.encryptedSecret),
+      updatedAt: totp?.updatedAt || null
+    };
+  }
+  createTotpSetup(account = "VaultAdmin") {
+    const secretBase32 = generateTotpSecret();
+    const otpauthUri = buildOtpAuthUri({ secret: secretBase32, account });
+    return { secretBase32, otpauthUri };
+  }
+  enableTotp(secretBase32, verificationCode, { timestampMs = Date.now() } = {}) {
+    const cleanSecret = String(secretBase32 ?? "").trim().toUpperCase().replace(/\s+/g, "");
+    if (!cleanSecret) {
+      throw new Error("TOTP setup secret is required.");
+    }
+    const check2 = verifyTotpCode(cleanSecret, verificationCode, { timestampMs, lastUsedStep: -1 });
+    if (!check2.valid) {
+      throw new Error("Invalid 6-digit 2FA verification code. Check your authenticator clock and try again.");
+    }
+    const keyBuf = loadOrCreateMasterKey(this.vaultPath, { createIfMissing: true });
+    const keyId = computeKeyId(keyBuf);
+    const data = readRawVault(this.vaultPath);
+    if (data.keyId && data.keyId !== keyId) {
+      throw new Error(`Secret Vault master key mismatch (expected keyId ${data.keyId}, got ${keyId}).`);
+    }
+    const updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+    const nextSecurity = {
+      ...data.security || {},
+      totp: {
+        enabled: true,
+        encryptedSecret: encryptPayloadWithAad(cleanSecret, TOTP_AAD_LABEL, keyBuf),
+        lastUsedStep: check2.matchedStep,
+        updatedAt
+      }
+    };
+    writeRawVault(this.vaultPath, {
+      version: VAULT_VERSION,
+      cipher: VAULT_CIPHER,
+      keyId: data.keyId || keyId,
+      security: nextSecurity,
+      secrets: data.secrets
+    });
+    return { ok: true, enabled: true, updatedAt };
+  }
+  verifyTotp(code, { timestampMs = Date.now() } = {}) {
+    const data = readRawVault(this.vaultPath);
+    const totp = data.security?.totp;
+    if (!totp?.enabled || !totp?.encryptedSecret) {
+      return { valid: true, enabled: false, reason: "totp_not_enabled" };
+    }
+    const keyBuf = loadOrCreateMasterKey(this.vaultPath, { createIfMissing: false });
+    if (data.keyId && data.keyId !== computeKeyId(keyBuf)) {
+      throw new Error(
+        `Secret Vault master key mismatch (expected keyId ${data.keyId}, got ${computeKeyId(keyBuf)}).`
+      );
+    }
+    const secretBase32 = decryptPayloadWithAad(totp.encryptedSecret, TOTP_AAD_LABEL, keyBuf);
+    const check2 = verifyTotpCode(secretBase32, code, {
+      timestampMs,
+      lastUsedStep: Number.isInteger(totp.lastUsedStep) ? totp.lastUsedStep : -1
+    });
+    if (!check2.valid) {
+      return { valid: false, enabled: true, reason: check2.reason };
+    }
+    const nextSecurity = {
+      ...data.security || {},
+      totp: {
+        ...totp,
+        lastUsedStep: check2.matchedStep
+      }
+    };
+    writeRawVault(this.vaultPath, {
+      version: data.version || VAULT_VERSION,
+      cipher: data.cipher || VAULT_CIPHER,
+      keyId: data.keyId || null,
+      security: nextSecurity,
+      secrets: data.secrets
+    });
+    return { valid: true, enabled: true, matchedStep: check2.matchedStep, reason: "ok" };
+  }
+  requireTotpIfEnabled(code, { timestampMs = Date.now() } = {}) {
+    const status = this.getTotpStatus();
+    if (!status.enabled) return { verified: true, enabled: false };
+    if (!code || !String(code).trim()) {
+      throw new Error("2FA verification code required. Enter your 6-digit authenticator code.");
+    }
+    const res = this.verifyTotp(code, { timestampMs });
+    if (!res.valid) {
+      if (res.reason === "replayed") {
+        throw new Error("That 2FA code was already used. Wait for the next 6-digit code.");
+      }
+      throw new Error("Invalid 6-digit 2FA code.");
+    }
+    return { verified: true, enabled: true };
+  }
+  disableTotp(code, { timestampMs = Date.now() } = {}) {
+    const status = this.getTotpStatus();
+    if (!status.enabled) return { ok: true, enabled: false };
+    this.requireTotpIfEnabled(code, { timestampMs });
+    const data = readRawVault(this.vaultPath);
+    const nextSecurity = { ...data.security || {} };
+    delete nextSecurity.totp;
+    writeRawVault(this.vaultPath, {
+      version: data.version || VAULT_VERSION,
+      cipher: data.cipher || VAULT_CIPHER,
+      keyId: data.keyId || null,
+      security: nextSecurity,
+      secrets: data.secrets
+    });
+    return { ok: true, enabled: false };
+  }
+  save(rawName, value, description = "", options = {}) {
     const name = validateSecretName(normalizeSecretName(rawName));
     const cleanValue = String(value ?? "").trim();
     if (!cleanValue) {
       throw new Error("Secret value cannot be empty.");
+    }
+    if (options.requireTotp !== false) {
+      this.requireTotpIfEnabled(options.totpCode);
     }
     const keyBuf = loadOrCreateMasterKey(this.vaultPath, { createIfMissing: true });
     const keyId = computeKeyId(keyBuf);
@@ -21853,16 +22247,20 @@ var SecretVaultStore = class {
           String(existing.value).trim(),
           existing.description || "",
           existing.updatedAt || (/* @__PURE__ */ new Date()).toISOString(),
-          keyBuf
+          keyBuf,
+          existing.allowedHosts || []
         );
       }
     }
+    const prevEntry = nextSecrets[name];
+    const allowedHosts = options.allowedHosts !== void 0 ? normalizeHostList(options.allowedHosts) : Array.isArray(prevEntry?.allowedHosts) ? prevEntry.allowedHosts : [];
     const updatedAt = (/* @__PURE__ */ new Date()).toISOString();
-    nextSecrets[name] = buildEncryptedEntry(name, cleanValue, description, updatedAt, keyBuf);
+    nextSecrets[name] = buildEncryptedEntry(name, cleanValue, description, updatedAt, keyBuf, allowedHosts);
     writeRawVault(this.vaultPath, {
       version: VAULT_VERSION,
       cipher: VAULT_CIPHER,
       keyId,
+      security: data.security || {},
       secrets: nextSecrets
     });
     return {
@@ -21870,12 +22268,51 @@ var SecretVaultStore = class {
       name,
       masked: nextSecrets[name].masked,
       description: nextSecrets[name].description,
+      allowedHosts: nextSecrets[name].allowedHosts,
       updatedAt,
       encrypted: true
     };
   }
-  remove(rawName) {
+  updatePolicy(rawName, { allowedHosts, description, totpCode, requireTotp = true } = {}) {
     const name = validateSecretName(normalizeSecretName(rawName));
+    if (requireTotp) {
+      this.requireTotpIfEnabled(totpCode);
+    }
+    const data = readRawVault(this.vaultPath);
+    const existing = data.secrets[name];
+    if (!existing) {
+      throw new Error(`Secret ${name} not found in Secret Vault.`);
+    }
+    const nextHosts = allowedHosts !== void 0 ? normalizeHostList(allowedHosts) : existing.allowedHosts || [];
+    const nextDesc = description !== void 0 ? String(description ?? "").trim() : existing.description || "";
+    const updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+    data.secrets[name] = {
+      ...existing,
+      allowedHosts: nextHosts,
+      description: nextDesc,
+      updatedAt
+    };
+    writeRawVault(this.vaultPath, {
+      version: data.version || VAULT_VERSION,
+      cipher: data.cipher || VAULT_CIPHER,
+      keyId: data.keyId || null,
+      security: data.security || {},
+      secrets: data.secrets
+    });
+    return {
+      ok: true,
+      name,
+      masked: existing.masked || "\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022",
+      description: nextDesc,
+      allowedHosts: nextHosts,
+      updatedAt
+    };
+  }
+  remove(rawName, { totpCode, requireTotp = true } = {}) {
+    const name = validateSecretName(normalizeSecretName(rawName));
+    if (requireTotp) {
+      this.requireTotpIfEnabled(totpCode);
+    }
     const data = readRawVault(this.vaultPath);
     const existed = Object.prototype.hasOwnProperty.call(data.secrets, name);
     if (existed) {
@@ -21884,6 +22321,7 @@ var SecretVaultStore = class {
         version: data.version || VAULT_VERSION,
         cipher: data.cipher || VAULT_CIPHER,
         keyId: data.keyId || null,
+        security: data.security || {},
         secrets: data.secrets
       });
     }
@@ -21910,18 +22348,64 @@ function loadAppHtml() {
   const htmlPath = override && fs2.existsSync(override) ? override : path2.join(__dirname, "app.html");
   return fs2.readFileSync(htmlPath, "utf8");
 }
+function discoverDaemonUrl() {
+  if (process.env.SECRET_VAULT_DAEMON_URL) return process.env.SECRET_VAULT_DAEMON_URL;
+  const candidates = [
+    "/run/secret-vaultd/daemon.json",
+    path2.join(os2.homedir(), ".config", "antigravity-secret-vault", "daemon.json")
+  ];
+  for (const file of candidates) {
+    if (!fs2.existsSync(file)) continue;
+    try {
+      const info = JSON.parse(fs2.readFileSync(file, "utf8"));
+      if (info?.controlUrl) return info.controlUrl;
+    } catch {
+    }
+  }
+  return null;
+}
+async function queryDaemonSnapshot() {
+  const controlUrl = discoverDaemonUrl();
+  if (!controlUrl) {
+    return { connected: false, controlUrl: null, proxyUrl: null, leases: [], audit: [] };
+  }
+  const base = controlUrl.replace(/\/$/, "");
+  try {
+    const [healthRes, leasesRes, auditRes] = await Promise.all([
+      fetch(`${base}/health`, { signal: AbortSignal.timeout(800) }),
+      fetch(`${base}/leases`, { signal: AbortSignal.timeout(800) }),
+      fetch(`${base}/audit?limit=40`, { signal: AbortSignal.timeout(800) })
+    ]);
+    if (!healthRes.ok) {
+      return { connected: false, controlUrl, proxyUrl: null, leases: [], audit: [] };
+    }
+    const health = await healthRes.json();
+    const leasesData = leasesRes.ok ? await leasesRes.json() : { leases: [] };
+    const auditData = auditRes.ok ? await auditRes.json() : { audit: [] };
+    return {
+      connected: true,
+      controlUrl,
+      proxyUrl: health.proxyHost && health.proxyPort ? `http://${health.proxyHost}:${health.proxyPort}` : null,
+      activeLeaseCount: health.activeLeaseCount || 0,
+      leases: leasesData.leases || [],
+      audit: auditData.audit || []
+    };
+  } catch {
+    return { connected: false, controlUrl, proxyUrl: null, leases: [], audit: [] };
+  }
+}
 var dataDir = parseDataDir(process.argv.slice(2));
 var store = new SecretVaultStore(dataDir);
 var server = new McpServer({
   name: "secret-vault",
-  version: "0.3.0"
+  version: "0.4.0"
 });
 server.registerResource(
   "secret-vault-app",
   APP_URI,
   {
     title: "Secret Vault UI",
-    description: "Zero-exposure secret input card and vault manager UI for Antigravity.",
+    description: "Zero-exposure secret input card, host-pinning policy manager, and 2FA settings for Antigravity.",
     mimeType: RESOURCE_MIME_TYPE,
     _meta: {
       ui: {
@@ -21948,12 +22432,15 @@ server.registerTool(
   "request_secret",
   {
     title: "Request a secret securely",
-    description: "Displays a secure masked input box inline in the chat so the user can save a secret (API key, token, password) directly into the local 0600 Secret Vault without ever pasting it into the conversation or exposing it to the model.",
+    description: "Displays a secure masked input box inline in the chat so the user can save a secret (API key, token, password) and approve its allowed proxy destination hosts directly into the local 0600 Secret Vault without ever pasting it into the conversation or exposing it to the model.",
     inputSchema: {
       name: external_exports.string().optional().describe("Environment variable / secret name in UPPER_SNAKE_CASE, e.g. GEMINI_API_KEY."),
       label: external_exports.string().optional().describe('Short human-friendly title shown in the card, e.g. "Gemini API Key (Paid Tier)".'),
       description: external_exports.string().optional().describe("Why this secret is needed and where the user can get it."),
-      placeholder: external_exports.string().optional().describe("Optional placeholder hint for the input field (never a real key).")
+      placeholder: external_exports.string().optional().describe("Optional placeholder hint for the input field (never a real key)."),
+      suggested_hosts: external_exports.array(external_exports.string()).optional().describe(
+        'Optional suggested destination hostnames for proxy host-pinning (e.g. ["api.openai.com"]). Shown to the user for human approval; never auto-saved without user confirmation.'
+      )
     },
     _meta: {
       ui: {
@@ -21971,21 +22458,33 @@ server.registerTool(
         existing = null;
       }
     }
+    let suggestedHosts = [];
+    try {
+      suggestedHosts = args.suggested_hosts?.length ? normalizeHostList(args.suggested_hosts) : suggestAllowedHosts(cleanName);
+    } catch {
+      suggestedHosts = suggestAllowedHosts(cleanName);
+    }
     const secrets = store.listMetadata();
+    const totp = store.getTotpStatus();
+    const daemon = await queryDaemonSnapshot();
     const structuredContent = {
       mode: "request",
       request: {
         name: cleanName,
         label: args.label || (cleanName ? `Enter ${cleanName}` : "Add a secret"),
-        description: args.description || "Encrypted at rest with AES-256-GCM (0600). Never sent to the model or saved in chat history.",
+        description: args.description || "Encrypted at rest with AES-256-GCM (0600). Supports host-pinned proxy mode so agents never see raw keys.",
         placeholder: args.placeholder || "Paste secret value\u2026",
         exists: Boolean(existing?.exists),
-        masked: existing?.masked || null
+        masked: existing?.masked || null,
+        allowedHosts: existing?.allowedHosts || [],
+        suggestedHosts
       },
       secrets,
+      totp,
+      daemon,
       vaultPath: store.vaultPath
     };
-    const statusLine = existing?.exists ? `Opened the secure Secret Vault prompt for ${cleanName} (currently stored as ${existing.masked}; user can replace it in the card).` : cleanName ? `Opened the secure Secret Vault prompt for ${cleanName}. Wait for the user to save it in the card.` : "Opened the secure Secret Vault prompt inline. Wait for the user to save a secret.";
+    const statusLine = existing?.exists ? `Opened the secure Secret Vault prompt for ${cleanName} (currently stored as ${existing.masked}; user can replace it or adjust allowed hosts in the card).` : cleanName ? `Opened the secure Secret Vault prompt for ${cleanName}. Wait for the user to save it in the card.` : "Opened the secure Secret Vault prompt inline. Wait for the user to save a secret.";
     return {
       content: [{ type: "text", text: statusLine }],
       structuredContent
@@ -21996,7 +22495,7 @@ server.registerTool(
   "open_secret_vault",
   {
     title: "Secret Vault",
-    description: "Opens the Secret Vault manager UI to add, rotate, or delete locally stored secrets without exposing their values to the model.",
+    description: "Opens the Secret Vault manager UI to add, rotate, delete secrets, manage allowed proxy hosts, revoke active leases, and configure 2FA (TOTP) without exposing raw values to the model.",
     inputSchema: {
       highlight: external_exports.string().optional().describe("Optional secret name to highlight or pre-fill.")
     },
@@ -22014,18 +22513,22 @@ server.registerTool(
   },
   async (args = {}) => {
     const secrets = store.listMetadata();
+    const totp = store.getTotpStatus();
+    const daemon = await queryDaemonSnapshot();
     const highlight = args?.highlight ? normalizeSecretName(args.highlight) : "";
     return {
       content: [
         {
           type: "text",
-          text: `Secret Vault opened (${secrets.length} secret${secrets.length === 1 ? "" : "s"} stored).`
+          text: `Secret Vault opened (${secrets.length} secret${secrets.length === 1 ? "" : "s"} stored${totp.enabled ? ", 2FA enabled" : ""}).`
         }
       ],
       structuredContent: {
         mode: "manage",
         highlight,
         secrets,
+        totp,
+        daemon,
         vaultPath: store.vaultPath
       }
     };
@@ -22035,15 +22538,18 @@ server.registerTool(
   "list_secrets",
   {
     title: "List stored secret names",
-    description: "Lists the names, descriptions, and masked previews of secrets stored in Secret Vault. Never exposes raw secret values.",
+    description: "Lists the names, descriptions, allowed proxy hosts, and masked previews of secrets stored in Secret Vault. Never exposes raw secret values.",
     inputSchema: {}
   },
   async () => {
     const secrets = store.listMetadata();
-    const summary = secrets.length === 0 ? "No secrets stored in Secret Vault yet." : secrets.map((s) => `- ${s.name} (${s.masked})${s.description ? `: ${s.description}` : ""}`).join("\n");
+    const summary = secrets.length === 0 ? "No secrets stored in Secret Vault yet." : secrets.map((s) => {
+      const hosts = s.allowedHosts?.length ? ` [hosts: ${s.allowedHosts.join(", ")}]` : " [no proxy hosts]";
+      return `- ${s.name} (${s.masked})${hosts}${s.description ? `: ${s.description}` : ""}`;
+    }).join("\n");
     return {
       content: [{ type: "text", text: summary }],
-      structuredContent: { secrets, count: secrets.length }
+      structuredContent: { secrets, count: secrets.length, totp: store.getTotpStatus() }
     };
   }
 );
@@ -22051,14 +22557,15 @@ server.registerTool(
   "has_secret",
   {
     title: "Check whether a secret exists",
-    description: "Checks if a secret exists in Secret Vault and returns only its masked preview and metadata (never its raw value).",
+    description: "Checks if a secret exists in Secret Vault and returns only its masked preview, allowed proxy hosts, and metadata (never its raw value).",
     inputSchema: {
       name: external_exports.string().describe("Secret name, e.g. GEMINI_API_KEY.")
     }
   },
   async ({ name }) => {
     const info = store.has(name);
-    const text = info.exists ? `Secret ${info.name} is stored (${info.masked}). Use secret-vault-run to inject it into commands.` : `Secret ${info.name} is NOT stored yet. Call request_secret to let the user enter it securely.`;
+    const proxyHint = info.allowedHosts?.length ? ` Allowed hosts: [${info.allowedHosts.join(", ")}] \u2014 use "secret-vault-run --proxy --secret ${info.name} -- <cmd>" so the process never touches the raw key.` : ` No allowed_hosts configured yet \u2014 use "secret-vault-run --secret ${info.name} -- <cmd>" (or ask the user to pin hosts in Secret Vault UI for --proxy mode).`;
+    const text = info.exists ? `Secret ${info.name} is stored (${info.masked}).${proxyHint}` : `Secret ${info.name} is NOT stored yet. Call request_secret to let the user enter it securely.`;
     return {
       content: [{ type: "text", text }],
       structuredContent: info
@@ -22069,11 +22576,13 @@ server.registerTool(
   "vault_save_secret",
   {
     title: "Save secret (app-only)",
-    description: "Internal app-only tool to store a secret in the local 0600 vault.",
+    description: "Internal app-only tool to store a secret and its allowed proxy hosts in the encrypted 0600 vault.",
     inputSchema: {
       name: external_exports.string(),
       value: external_exports.string(),
-      description: external_exports.string().optional()
+      description: external_exports.string().optional(),
+      allowedHosts: external_exports.union([external_exports.string(), external_exports.array(external_exports.string())]).optional(),
+      totpCode: external_exports.string().optional()
     },
     _meta: {
       ui: {
@@ -22081,14 +22590,49 @@ server.registerTool(
       }
     }
   },
-  async ({ name, value, description }) => {
-    const saved = store.save(name, value, description || "");
+  async ({ name, value, description, allowedHosts, totpCode }) => {
+    const saved = store.save(name, value, description || "", {
+      allowedHosts,
+      totpCode
+    });
     const secrets = store.listMetadata();
     return {
       content: [{ type: "text", text: `Saved ${saved.name} (${saved.masked}).` }],
       structuredContent: {
         saved,
         secrets,
+        totp: store.getTotpStatus(),
+        vaultPath: store.vaultPath
+      }
+    };
+  }
+);
+server.registerTool(
+  "vault_update_policy",
+  {
+    title: "Update secret host policy (app-only)",
+    description: "Internal app-only tool to update allowed proxy hosts and description without re-entering the secret value.",
+    inputSchema: {
+      name: external_exports.string(),
+      allowedHosts: external_exports.union([external_exports.string(), external_exports.array(external_exports.string())]),
+      description: external_exports.string().optional(),
+      totpCode: external_exports.string().optional()
+    },
+    _meta: {
+      ui: {
+        visibility: ["app"]
+      }
+    }
+  },
+  async ({ name, allowedHosts, description, totpCode }) => {
+    const updated = store.updatePolicy(name, { allowedHosts, description, totpCode });
+    const secrets = store.listMetadata();
+    return {
+      content: [{ type: "text", text: `Updated host policy for ${updated.name}.` }],
+      structuredContent: {
+        updated,
+        secrets,
+        totp: store.getTotpStatus(),
         vaultPath: store.vaultPath
       }
     };
@@ -22100,7 +22644,8 @@ server.registerTool(
     title: "Delete secret (app-only)",
     description: "Internal app-only tool to remove a secret from the local vault.",
     inputSchema: {
-      name: external_exports.string()
+      name: external_exports.string(),
+      totpCode: external_exports.string().optional()
     },
     _meta: {
       ui: {
@@ -22108,15 +22653,16 @@ server.registerTool(
       }
     }
   },
-  async ({ name }) => {
+  async ({ name, totpCode }) => {
     const clean = validateSecretName(normalizeSecretName(name));
-    const removed = store.remove(clean);
+    const removed = store.remove(clean, { totpCode });
     const secrets = store.listMetadata();
     return {
       content: [{ type: "text", text: `Deleted ${clean}.` }],
       structuredContent: {
         removed,
         secrets,
+        totp: store.getTotpStatus(),
         vaultPath: store.vaultPath
       }
     };
@@ -22125,8 +22671,8 @@ server.registerTool(
 server.registerTool(
   "vault_list_secrets",
   {
-    title: "Refresh secret list (app-only)",
-    description: "Internal app-only tool to fetch current secret metadata for the UI.",
+    title: "Refresh secret list & proxy status (app-only)",
+    description: "Internal app-only tool to fetch current secret metadata, 2FA state, and live daemon leases/audit for the UI.",
     inputSchema: {},
     _meta: {
       ui: {
@@ -22136,12 +22682,141 @@ server.registerTool(
   },
   async () => {
     const secrets = store.listMetadata();
+    const totp = store.getTotpStatus();
+    const daemon = await queryDaemonSnapshot();
     return {
       content: [{ type: "text", text: `${secrets.length} secrets` }],
       structuredContent: {
         secrets,
+        totp,
+        daemon,
         vaultPath: store.vaultPath
       }
+    };
+  }
+);
+server.registerTool(
+  "vault_totp_setup",
+  {
+    title: "Start 2FA TOTP setup (app-only)",
+    description: "Generates a fresh TOTP secret and otpauth URI for the human to add to an authenticator app.",
+    inputSchema: {},
+    _meta: {
+      ui: {
+        visibility: ["app"]
+      }
+    }
+  },
+  async () => {
+    const setup = store.createTotpSetup("SecretVault");
+    return {
+      content: [{ type: "text", text: "Generated TOTP 2FA setup secret." }],
+      structuredContent: setup
+    };
+  }
+);
+server.registerTool(
+  "vault_totp_enable",
+  {
+    title: "Verify & enable 2FA TOTP (app-only)",
+    description: "Verifies a 6-digit TOTP code and enables 2FA protection on sensitive vault changes.",
+    inputSchema: {
+      secretBase32: external_exports.string(),
+      code: external_exports.string()
+    },
+    _meta: {
+      ui: {
+        visibility: ["app"]
+      }
+    }
+  },
+  async ({ secretBase32, code }) => {
+    const res = store.enableTotp(secretBase32, code);
+    return {
+      content: [{ type: "text", text: "2FA (TOTP) enabled for Secret Vault." }],
+      structuredContent: { ...res, totp: store.getTotpStatus() }
+    };
+  }
+);
+server.registerTool(
+  "vault_totp_disable",
+  {
+    title: "Disable 2FA TOTP (app-only)",
+    description: "Requires a valid 6-digit TOTP code to disable 2FA protection.",
+    inputSchema: {
+      code: external_exports.string()
+    },
+    _meta: {
+      ui: {
+        visibility: ["app"]
+      }
+    }
+  },
+  async ({ code }) => {
+    const res = store.disableTotp(code);
+    return {
+      content: [{ type: "text", text: "2FA (TOTP) disabled for Secret Vault." }],
+      structuredContent: { ...res, totp: store.getTotpStatus() }
+    };
+  }
+);
+server.registerTool(
+  "vault_revoke_lease",
+  {
+    title: "Revoke a proxy capability lease (app-only)",
+    description: "Immediately revokes an active capability lease on the connected secret-vault-daemon.",
+    inputSchema: {
+      leaseId: external_exports.string()
+    },
+    _meta: {
+      ui: {
+        visibility: ["app"]
+      }
+    }
+  },
+  async ({ leaseId }) => {
+    const controlUrl = discoverDaemonUrl();
+    if (!controlUrl) {
+      throw new Error("No running secret-vault-daemon detected.");
+    }
+    const res = await fetch(`${controlUrl.replace(/\/$/, "")}/leases/${encodeURIComponent(leaseId)}`, {
+      method: "DELETE",
+      signal: AbortSignal.timeout(1500)
+    });
+    if (!res.ok) throw new Error(`Daemon returned HTTP ${res.status}`);
+    const daemon = await queryDaemonSnapshot();
+    return {
+      content: [{ type: "text", text: `Revoked lease ${leaseId}.` }],
+      structuredContent: { ok: true, daemon }
+    };
+  }
+);
+server.registerTool(
+  "vault_revoke_all_leases",
+  {
+    title: "Revoke all active leases (app-only)",
+    description: "Kill switch: revokes all active capability leases on the connected secret-vault-daemon.",
+    inputSchema: {},
+    _meta: {
+      ui: {
+        visibility: ["app"]
+      }
+    }
+  },
+  async () => {
+    const controlUrl = discoverDaemonUrl();
+    if (!controlUrl) {
+      throw new Error("No running secret-vault-daemon detected.");
+    }
+    const res = await fetch(`${controlUrl.replace(/\/$/, "")}/leases/revoke-all`, {
+      method: "POST",
+      signal: AbortSignal.timeout(1500)
+    });
+    if (!res.ok) throw new Error(`Daemon returned HTTP ${res.status}`);
+    const daemon = await queryDaemonSnapshot();
+    return {
+      content: [{ type: "text", text: "Revoked all active proxy leases." }],
+      structuredContent: { ok: true, daemon }
     };
   }
 );
