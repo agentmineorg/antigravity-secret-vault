@@ -131,3 +131,7 @@ To disable / rollback anytime:
   sudo cp ${PAM_BACKUP} ${PAM_SUDO} && sudo rm -f ${SUDOERS_DROPIN}
 ================================================================================
 EOF
+
+if [[ -x "${SCRIPT_DIR}/security-audit.sh" ]]; then
+  "${SCRIPT_DIR}/security-audit.sh" "${SUDO_USER:-}"
+fi

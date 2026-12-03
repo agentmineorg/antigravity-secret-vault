@@ -87,13 +87,17 @@ Optional flags:
 
 ### 2. Single-Computer Hardened Daemon Mode (Linux `systemd`)
 
-Isolate `vault.json` and `.master.key` under a dedicated OS user (`secret-vaultd`) so AI agents running under your user cannot read secrets from disk:
+Isolate `vault.json` and `.master.key` under a dedicated OS user (`secret-vaultd`) so AI agents running under your user cannot read secrets from disk. The installer automatically runs a live **Security Audit** checking for `NOPASSWD` sudo rules, root-equivalent groups (`docker`, `libvirt`), and `/var/lib/secret-vault` isolation:
 
 ```bash
+# Vault + proxy isolation only:
 sudo ./scripts/install-hardened-daemon.sh
+
+# Vault + proxy isolation + biometric Passkey approval for Linux `sudo`:
+sudo ./scripts/install-hardened-daemon.sh --with-passkey-sudo
 ```
 
-Then verify your Linux password and remove `NOPASSWD` from `sudoers` (see the script's post-install checklist).
+You can also run the audit anytime with `./scripts/security-audit.sh`.
 
 ### 3. Direct Injection Mode (Non-HTTP Protocols)
 

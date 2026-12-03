@@ -10,13 +10,31 @@
 # tokens through the proxy — they get "Permission denied" if they try to read vault.json.
 #
 # Usage:
-#   sudo ./scripts/install-hardened-daemon.sh
+#   sudo ./scripts/install-hardened-daemon.sh [--with-passkey-sudo]
 set -euo pipefail
 
 if [[ "${EUID}" -ne 0 ]]; then
   echo "Error: Please run this installer as root (e.g. sudo $0)." >&2
   exit 1
 fi
+
+WITH_PASSKEY_SUDO=0
+for arg in "$@"; do
+  case "${arg}" in
+    --with-passkey-sudo)
+      WITH_PASSKEY_SUDO=1
+      ;;
+    --help|-h)
+      echo "Usage: sudo $0 [--with-passkey-sudo]"
+      echo "  --with-passkey-sudo   Also enable biometric Passkey (phone/laptop fingerprint) approval for Linux sudo via PAM."
+      exit 0
+      ;;
+    *)
+      echo "Unknown option: ${arg}" >&2
+      exit 2
+      ;;
+  esac
+done
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -136,25 +154,17 @@ systemctl enable --now secret-vaultd.service
 sleep 1
 systemctl --no-pager --full status secret-vaultd.service || true
 
-cat <<EOF
+echo "Secret Vault Hardened Daemon Installed!"
+echo "================================================================================"
+echo "- Vault & Master Key : ${DATA_DIR} (0700, owned by ${VAULT_USER})"
+echo "- HTTPS MITM Proxy   : http://127.0.0.1:${PROXY_PORT}"
+echo "- Control API / UI   : http://127.0.0.1:${CONTROL_PORT}"
+echo "- Public CA Cert     : ${RUN_DIR}/ca.crt"
 
-================================================================================
-Secret Vault Hardened Daemon Installed!
-================================================================================
-- Vault & Master Key : ${DATA_DIR} (0700, owned by ${VAULT_USER})
-- HTTPS MITM Proxy   : http://127.0.0.1:${PROXY_PORT}
-- Control API        : http://127.0.0.1:${CONTROL_PORT}
-- Public CA Cert     : ${RUN_DIR}/ca.crt
-
-IMPORTANT — Completing OS Isolation on a Single Computer:
-1. Verify you know your Linux login password BEFORE changing sudoers:
-     su - \$USER -c "echo Password OK"
-2. Remove passwordless sudo (NOPASSWD) for your agent user in /etc/sudoers
-   or /etc/sudoers.d/* using 'sudo visudo' so an AI agent cannot escalate to root
-   and read ${DATA_DIR}.
-3. (Optional) Remove your agent user from root-equivalent groups ('docker', 'libvirt')
-   or switch Docker to Rootless mode (dockerd-rootless-setuptool.sh).
-4. (Optional) Enable 2FA (TOTP) for Linux sudo via 'libpam-google-authenticator'
-   AND enable 2FA inside the Secret Vault UI (2FA tab) for single-use 6-digit codes.
-================================================================================
-EOF
+if [[ "${WITH_PASSKEY_SUDO}" -eq 1 && -x "${SCRIPT_DIR}/install-passkey-sudo.sh" ]]; then
+  echo ""
+  echo "Enabling Passkey biometric sudo (--with-passkey-sudo)..."
+  "${SCRIPT_DIR}/install-passkey-sudo.sh"
+elif [[ -x "${SCRIPT_DIR}/security-audit.sh" ]]; then
+  "${SCRIPT_DIR}/security-audit.sh" "${SUDO_USER:-}"
+fi

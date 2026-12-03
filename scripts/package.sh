@@ -30,6 +30,7 @@ cp "${ROOT}/scripts/secret-vault-admin.mjs" "${STAGE}/secret-vault/scripts/secre
 cp "${ROOT}/scripts/pam-passkey-sudo.mjs" "${STAGE}/secret-vault/scripts/pam-passkey-sudo.mjs"
 cp "${ROOT}/scripts/install-hardened-daemon.sh" "${STAGE}/secret-vault/scripts/install-hardened-daemon.sh"
 cp "${ROOT}/scripts/install-passkey-sudo.sh" "${STAGE}/secret-vault/scripts/install-passkey-sudo.sh"
+cp "${ROOT}/scripts/security-audit.sh" "${STAGE}/secret-vault/scripts/security-audit.sh"
 chmod 755 "${STAGE}/secret-vault/scripts/"*
 
 tar -czf "${ARCHIVE}" -C "${STAGE}" secret-vault
