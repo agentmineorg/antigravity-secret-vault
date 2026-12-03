@@ -1,11 +1,53 @@
 /**
- * Mobile-first Human Admin Console served directly by secret-vault-daemon.
- * Supports:
- *   - Fingerprint / Passkey unlock & enrollment (Android, iOS, macOS TouchID, Windows Hello, YubiKey)
- *   - Adding/rotating secrets & editing allowed_hosts without touching agent chat/terminal
- *   - Live capability leases & 1-click Revoke / Revoke All kill switch
- *   - Real-time security audit feed (ALLOWED_SWAP / BLOCKED_EXFIL)
+ * Unified, mobile-first PWA Human Admin Console served directly by secret-vault-daemon.
+ * Visual design matches the Antigravity Secret Vault MCP App while providing:
+ *   - Hardware Passkey (Android Fingerprint / iOS FaceID / TouchID / Windows Hello / YubiKey)
+ *   - Installable PWA ("Add to Home Screen" standalone app on phone)
+ *   - Deep-link prefill from Antigravity MCP App (?add=NAME&hosts=api.example.com)
+ *   - Live capability leases + 1-tap Revoke / Revoke All kill switch + Security Audit feed
  */
+
+export const SECRET_VAULT_ICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#1E293B"/>
+      <stop offset="100%" stop-color="#0F172A"/>
+    </linearGradient>
+    <linearGradient id="accent" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#6366F1"/>
+    </linearGradient>
+  </defs>
+  <rect x="12" y="12" width="104" height="104" rx="24" fill="url(#bg)" stroke="url(#accent)" stroke-width="4"/>
+  <path d="M46 58V46a18 18 0 0 1 36 0v12" fill="none" stroke="url(#accent)" stroke-width="7" stroke-linecap="round"/>
+  <rect x="36" y="56" width="56" height="42" rx="10" fill="url(#accent)"/>
+  <circle cx="64" cy="74" r="6" fill="#0F172A"/>
+  <rect x="61.5" y="76" width="5" height="12" rx="2.5" fill="#0F172A"/>
+</svg>`;
+
+export function renderWebManifest() {
+  return JSON.stringify(
+    {
+      name: 'Antigravity Secret Vault',
+      short_name: 'Secret Vault',
+      description: 'Biometric Passkey admin console for Antigravity Secret Vault deterministic proxy.',
+      start_url: '/',
+      display: 'standalone',
+      background_color: '#0f172a',
+      theme_color: '#0f172a',
+      icons: [
+        {
+          src: '/icon.svg',
+          sizes: 'any',
+          type: 'image/svg+xml',
+          purpose: 'any maskable',
+        },
+      ],
+    },
+    null,
+    2
+  );
+}
 
 export function renderAdminConsoleHtml() {
   return `<!doctype html>
@@ -13,85 +55,148 @@ export function renderAdminConsoleHtml() {
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
-  <title>Secret Vault Admin</title>
+  <meta name="theme-color" content="#0f172a" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="Secret Vault" />
+  <link rel="manifest" href="/manifest.webmanifest" />
+  <link rel="icon" type="image/svg+xml" href="/icon.svg" />
+  <title>Secret Vault</title>
   <style>
     :root {
       color-scheme: dark;
-      --bg: #0b1120;
-      --card: #131c31;
-      --card2: #0f172a;
+      --bg: #0f172a;
+      --surface: #1e293b;
+      --surface-subtle: rgba(15, 23, 42, 0.55);
       --border: rgba(148, 163, 184, 0.22);
-      --text: #f1f5f9;
+      --border-soft: rgba(148, 163, 184, 0.14);
+      --text: #f8fafc;
       --muted: #94a3b8;
-      --accent: #38bdf8;
+      --info: #38bdf8;
+      --indigo: #6366f1;
       --primary: #2563eb;
       --ok: #34d399;
       --danger: #f87171;
       --warn: #fbbf24;
     }
-    * { box-sizing: border-box; }
+    * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
     body {
       margin: 0;
       background: var(--bg);
       color: var(--text);
       font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-      font-size: 14px;
+      font-size: 13.5px;
       line-height: 1.45;
-      padding: 16px;
-      padding-bottom: 48px;
+      padding: max(14px, env(safe-area-inset-top)) 14px max(48px, env(safe-area-inset-bottom));
     }
-    .wrap { max-width: 680px; margin: 0 auto; display: flex; flex-direction: column; gap: 14px; }
+    .wrap { max-width: 640px; margin: 0 auto; display: flex; flex-direction: column; gap: 12px; }
     .card {
-      background: var(--card);
+      background: var(--surface);
       border: 1px solid var(--border);
       border-radius: 14px;
-      padding: 16px;
+      padding: 15px;
       display: flex;
       flex-direction: column;
       gap: 12px;
     }
-    .row { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
-    .title { font-size: 18px; font-weight: 700; margin: 0; }
-    .subtitle { font-size: 12.5px; color: var(--muted); }
-    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    .subcard {
+      background: var(--surface-subtle);
+      border: 1px solid var(--border-soft);
+      border-radius: 10px;
+      padding: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .header { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+    .brand { display: flex; align-items: center; gap: 11px; min-width: 0; }
+    .brand img { width: 36px; height: 36px; border-radius: 9px; flex-shrink: 0; }
+    .title { font-size: 15.5px; font-weight: 700; margin: 0; letter-spacing: -0.01em; }
+    .subtitle { font-size: 12px; color: var(--muted); margin-top: 1px; }
+    .row { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+
+    .status-dot {
+      display: inline-flex; align-items: center; gap: 5px; font-size: 11.5px; font-weight: 600;
+      padding: 2px 8px; border-radius: 999px;
+    }
+    .status-dot.unlocked { background: rgba(16, 185, 129, 0.14); color: var(--ok); border: 1px solid rgba(16, 185, 129, 0.3); }
+    .status-dot.locked { background: rgba(56, 189, 248, 0.12); color: var(--info); border: 1px solid rgba(56, 189, 248, 0.28); }
+
+    .hero-unlock {
+      background: linear-gradient(135deg, rgba(56, 189, 248, 0.14), rgba(99, 102, 241, 0.14));
+      border: 1px solid rgba(56, 189, 248, 0.32);
+    }
     .btn {
       padding: 10px 14px;
-      border-radius: 10px;
+      border-radius: 9px;
       border: 1px solid transparent;
-      font-size: 13.5px;
+      font-size: 13px;
       font-weight: 600;
       cursor: pointer;
       display: inline-flex;
       align-items: center;
       justify-content: center;
-      gap: 6px;
+      gap: 7px;
+      transition: filter 0.15s ease, background 0.15s ease;
     }
+    .btn:active { transform: scale(0.99); }
     .btn.full { width: 100%; }
-    .btn.primary { background: var(--primary); color: #fff; }
+    .btn.primary { background: linear-gradient(135deg, #2563eb, #4f46e5); color: #fff; }
+    .btn.primary:hover:not(:disabled) { filter: brightness(1.08); }
     .btn.secondary { background: transparent; border-color: var(--border); color: var(--text); }
-    .btn.danger { background: rgba(239, 68, 68, 0.16); border-color: rgba(248, 113, 113, 0.4); color: var(--danger); }
-    .btn.small { padding: 6px 10px; font-size: 12px; border-radius: 8px; }
-    .btn:disabled { opacity: 0.55; cursor: not-allowed; }
+    .btn.secondary:hover:not(:disabled) { background: rgba(148, 163, 184, 0.1); }
+    .btn.danger { background: rgba(239, 68, 68, 0.13); border-color: rgba(248, 113, 113, 0.38); color: var(--danger); }
+    .btn.small { padding: 6px 10px; font-size: 12px; border-radius: 7px; }
+    .btn:disabled { opacity: 0.5; cursor: not-allowed; }
+
     .input {
       width: 100%;
-      padding: 10px 12px;
-      border-radius: 10px;
+      padding: 9px 11px;
+      border-radius: 8px;
       border: 1px solid var(--border);
-      background: var(--card2);
+      background: var(--bg);
       color: var(--text);
-      font-size: 14px;
+      font-size: 13.5px;
       outline: none;
     }
-    .input:focus { border-color: var(--accent); }
-    label { font-size: 11.5px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); display: block; margin-bottom: 4px; }
-    .field { display: flex; flex-direction: column; gap: 4px; }
-    .banner { padding: 10px 12px; border-radius: 10px; font-size: 13px; }
+    .input:focus { border-color: var(--info); box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.2); }
+    label { font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); display: block; margin-bottom: 4px; }
+    .field { display: flex; flex-direction: column; gap: 3px; }
+    .hint { font-size: 11.5px; color: var(--muted); }
+
+    .banner { padding: 9px 11px; border-radius: 9px; font-size: 12.5px; }
     .banner.ok { background: rgba(16, 185, 129, 0.14); border: 1px solid rgba(16, 185, 129, 0.35); color: var(--ok); }
-    .banner.err { background: rgba(239, 68, 68, 0.14); border: 1px solid rgba(239, 68, 68, 0.35); color: var(--danger); }
-    .banner.info { background: rgba(56, 189, 248, 0.12); border: 1px solid rgba(56, 189, 248, 0.3); color: var(--accent); }
-    .item {
-      background: var(--card2);
+    .banner.err { background: rgba(239, 68, 68, 0.14); border: 1px solid rgba(248, 113, 113, 0.35); color: var(--danger); }
+    .banner.info { background: rgba(56, 189, 248, 0.12); border: 1px solid rgba(56, 189, 248, 0.3); color: var(--info); }
+
+    .tabs {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 4px;
+      background: var(--surface);
       border: 1px solid var(--border);
+      border-radius: 11px;
+      padding: 4px;
+    }
+    .tab {
+      background: transparent;
+      border: none;
+      color: var(--muted);
+      padding: 8px 6px;
+      border-radius: 8px;
+      font-size: 12.5px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .tab.active {
+      background: rgba(56, 189, 248, 0.16);
+      color: var(--text);
+    }
+
+    .item {
+      background: var(--bg);
+      border: 1px solid var(--border-soft);
       border-radius: 10px;
       padding: 10px 12px;
       display: flex;
@@ -102,51 +207,49 @@ export function renderAdminConsoleHtml() {
     }
     .badge {
       display: inline-block;
-      padding: 2px 7px;
-      border-radius: 6px;
-      font-size: 11.5px;
-      background: rgba(56, 189, 248, 0.14);
-      color: var(--accent);
+      padding: 1px 6px;
+      border-radius: 5px;
+      font-size: 11px;
+      background: rgba(148, 163, 184, 0.16);
+      color: #e2e8f0;
       margin-right: 4px;
       margin-top: 3px;
     }
+    .badge.host { background: rgba(56, 189, 248, 0.14); color: var(--info); border: 1px solid rgba(56, 189, 248, 0.25); }
     .badge.ok { background: rgba(16, 185, 129, 0.16); color: var(--ok); }
     .badge.danger { background: rgba(239, 68, 68, 0.18); color: var(--danger); }
-    .badge.warn { background: rgba(245, 158, 11, 0.16); color: var(--warn); }
-    .tabs { display: flex; gap: 6px; overflow-x: auto; }
-    .tab {
-      background: transparent;
-      border: 1px solid var(--border);
-      color: var(--muted);
-      padding: 7px 12px;
-      border-radius: 9px;
-      font-size: 13px;
-      font-weight: 600;
-      cursor: pointer;
+    .badge.warn { background: rgba(245, 158, 11, 0.14); color: var(--warn); border: 1px solid rgba(245, 158, 11, 0.25); }
+    .chips { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 4px; }
+    .chip {
+      font-size: 11px; padding: 3px 8px; border-radius: 999px; cursor: pointer;
+      background: rgba(56, 189, 248, 0.12); color: var(--info); border: 1px solid rgba(56, 189, 248, 0.28);
     }
-    .tab.active { background: rgba(56, 189, 248, 0.14); border-color: rgba(56, 189, 248, 0.4); color: var(--text); }
+    .section-title { font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); }
     .hidden { display: none !important; }
   </style>
 </head>
 <body>
   <div class="wrap">
     <div class="card">
-      <div class="row">
-        <div>
-          <h1 class="title">Secret Vault Admin</h1>
-          <div class="subtitle" id="status-line">Connecting to secret-vaultd…</div>
+      <div class="header">
+        <div class="brand">
+          <img src="/icon.svg" alt="Secret Vault" />
+          <div>
+            <h1 class="title">Secret Vault</h1>
+            <div class="subtitle" id="status-line">Connecting to secret-vaultd…</div>
+          </div>
         </div>
         <div class="row">
-          <button class="btn small secondary" id="btn-refresh">Refresh</button>
+          <span class="status-dot locked" id="lock-pill">Locked</span>
           <button class="btn small danger hidden" id="btn-lock">Lock</button>
         </div>
       </div>
       <div id="msg"></div>
     </div>
 
-    <div class="card hidden" id="enroll-card">
-      <div class="title" style="font-size:15px">Enroll This Device's Fingerprint (Passkey)</div>
-      <div class="subtitle">One-time link detected. Tap below to register your phone's fingerprint or laptop biometric key.</div>
+    <div class="card hero-unlock hidden" id="enroll-card">
+      <div class="title" style="font-size:15px">Register Your Device Fingerprint (Passkey)</div>
+      <div class="subtitle">One-time enrollment link active. Your private key stays inside this device's hardware security chip.</div>
       <div class="field">
         <label for="enroll-label">Device Name</label>
         <input id="enroll-label" class="input" value="My Phone (Fingerprint)" />
@@ -154,90 +257,110 @@ export function renderAdminConsoleHtml() {
       <button class="btn primary full" id="btn-enroll-passkey">Register Passkey with Fingerprint</button>
     </div>
 
-    <div class="card hidden" id="unlock-card">
-      <div class="title" style="font-size:15px">Unlock Vault Admin</div>
-      <div class="subtitle">Authenticate with your phone's fingerprint (Passkey) or admin token to add secrets and edit allowed hosts.</div>
+    <div class="card hero-unlock hidden" id="unlock-card">
+      <div class="title" style="font-size:15px">Biometric Vault Unlock</div>
+      <div class="subtitle">Verify with your fingerprint or laptop Passkey to save secrets, pin allowed proxy hosts, or manage devices.</div>
       <button class="btn primary full hidden" id="btn-passkey-login">Unlock with Fingerprint / Passkey</button>
       <details>
-        <summary class="subtitle" style="cursor:pointer">Or unlock with Admin Token</summary>
+        <summary class="subtitle" style="cursor:pointer">Advanced: unlock with static Admin Token</summary>
         <div style="margin-top:10px;display:flex;flex-direction:column;gap:8px">
           <input id="admin-token-input" class="input mono" type="password" placeholder="Paste SECRET_VAULT_ADMIN_TOKEN…" />
-          <button class="btn secondary" id="btn-token-login">Use Admin Token</button>
+          <button class="btn secondary" id="btn-token-login">Unlock with Token</button>
         </div>
       </details>
     </div>
 
     <div class="tabs">
-      <button class="tab active" data-tab="secrets">Secrets</button>
-      <button class="tab" data-tab="leases">Leases & Audit</button>
-      <button class="tab" data-tab="passkeys">Passkeys & 2FA</button>
+      <button class="tab active" data-tab="secrets" id="tab-btn-secrets">Secrets</button>
+      <button class="tab" data-tab="leases" id="tab-btn-leases">Leases & Audit</button>
+      <button class="tab" data-tab="passkeys" id="tab-btn-passkeys">Passkeys</button>
     </div>
 
     <div class="card" id="tab-secrets">
       <div class="row">
-        <div style="font-weight:700">Stored Secrets</div>
-        <button class="btn small primary hidden" id="btn-toggle-add">+ Add Secret</button>
+        <div class="section-title">Encrypted Secrets</div>
+        <div class="row">
+          <button class="btn small secondary" id="btn-refresh">Refresh</button>
+          <button class="btn small primary hidden" id="btn-toggle-add">+ Add Secret</button>
+        </div>
       </div>
-      <div class="card hidden" id="add-form" style="background:var(--card2)">
+
+      <div class="subcard hidden" id="add-form">
         <div class="field">
           <label for="s-name">Secret Name</label>
-          <input id="s-name" class="input mono" placeholder="OPENAI_API_KEY" />
+          <input id="s-name" class="input mono" placeholder="OPENAI_API_KEY" autocomplete="off" spellcheck="false" />
         </div>
         <div class="field">
           <label for="s-value">Secret Value</label>
-          <input id="s-value" class="input mono" type="password" placeholder="Paste API key…" />
+          <input id="s-value" class="input mono" type="password" placeholder="Paste API key…" autocomplete="off" spellcheck="false" />
         </div>
         <div class="field">
-          <label for="s-hosts">Allowed Proxy Hosts (comma-separated)</label>
-          <input id="s-hosts" class="input mono" placeholder="api.openai.com, *.googleapis.com" />
+          <label for="s-hosts">Allowed Proxy Hosts (Host-Pinning Whitelist)</label>
+          <input id="s-hosts" class="input mono" placeholder="api.openai.com, *.googleapis.com" autocomplete="off" spellcheck="false" />
+          <div class="chips" id="host-suggestions"></div>
+          <div class="hint">The proxy swaps the real key ONLY on requests to these hosts. Unauthorized hosts are blocked with HTTP 403.</div>
         </div>
         <div class="field">
           <label for="s-desc">Description (optional)</label>
-          <input id="s-desc" class="input" placeholder="Production key" />
+          <input id="s-desc" class="input" placeholder="Paid Tier API key" />
         </div>
         <div class="field hidden" id="s-totp-wrap">
           <label for="s-totp">2FA Code (6 digits)</label>
           <input id="s-totp" class="input mono" inputmode="numeric" maxlength="6" placeholder="123456" />
         </div>
-        <div class="row">
+        <div class="row" style="justify-content:flex-end">
           <button class="btn secondary" id="btn-cancel-add">Cancel</button>
           <button class="btn primary" id="btn-save-secret">Save Secret</button>
         </div>
       </div>
-      <div id="secrets-list"></div>
+
+      <div id="secrets-list" style="display:flex;flex-direction:column;gap:8px"></div>
     </div>
 
     <div class="card hidden" id="tab-leases">
       <div class="row">
-        <div style="font-weight:700">Active Capability Leases</div>
+        <div class="section-title">Active Capability Leases</div>
         <button class="btn small danger" id="btn-revoke-all">Revoke All</button>
       </div>
-      <div id="leases-list"></div>
-      <div style="font-weight:700;margin-top:8px">Recent Security Audit</div>
-      <div id="audit-list"></div>
+      <div id="leases-list" style="display:flex;flex-direction:column;gap:8px"></div>
+      <div class="section-title" style="margin-top:6px">Live Security Audit</div>
+      <div id="audit-list" style="display:flex;flex-direction:column;gap:6px"></div>
     </div>
 
     <div class="card hidden" id="tab-passkeys">
       <div class="row">
-        <div style="font-weight:700">Registered Passkeys (Fingerprints)</div>
-        <button class="btn small primary hidden" id="btn-add-passkey">+ Enroll This Device</button>
+        <div class="section-title">Registered Passkeys</div>
+        <button class="btn small primary hidden" id="btn-add-passkey">+ Add Device</button>
       </div>
-      <div class="subtitle">Passkeys use hardware-backed ECDSA P-256 keys (FaceID / TouchID / Android Fingerprint). Works on HTTPS (Tailscale Serve) or localhost.</div>
-      <div id="passkeys-list"></div>
+      <div class="subtitle">Hardware-backed ES256 Passkeys (Android Fingerprint, FaceID, TouchID, Windows Hello, YubiKey). Tip: use your browser menu → <strong>Install app / Add to Home Screen</strong> to use Secret Vault like a native phone app.</div>
+      <div id="passkeys-list" style="display:flex;flex-direction:column;gap:8px"></div>
     </div>
   </div>
 
   <script>
+    const params = new URLSearchParams(location.search);
     const state = {
       unlocked: false,
       adminToken: sessionStorage.getItem('sv_admin_token') || '',
-      enrollToken: new URLSearchParams(location.search).get('enroll') || '',
+      enrollToken: params.get('enroll') || '',
+      prefillName: (params.get('add') || '').toUpperCase(),
+      prefillHosts: params.get('hosts') || '',
       health: null,
       secrets: [],
       leases: [],
       audit: [],
       passkeys: [],
-      tab: 'secrets',
+      tab: params.get('tab') || 'secrets',
+    };
+
+    const KNOWN_HOSTS = {
+      OPENAI_API_KEY: ['api.openai.com'],
+      GEMINI_API_KEY: ['generativelanguage.googleapis.com'],
+      ANTHROPIC_API_KEY: ['api.anthropic.com'],
+      CLOUDFLARE_API_TOKEN: ['api.cloudflare.com'],
+      GITHUB_TOKEN: ['api.github.com', 'uploads.github.com'],
+      STRIPE_API_KEY: ['api.stripe.com'],
+      BROWSER_BRIDGE_AGENT_TOKEN: ['bridge.agentmine.org'],
     };
 
     const $ = (id) => document.getElementById(id);
@@ -275,6 +398,21 @@ export function renderAdminConsoleHtml() {
       return data;
     }
 
+    function updateHostSuggestions() {
+      const name = ($('s-name')?.value || '').trim().toUpperCase();
+      const suggested = KNOWN_HOSTS[name] || [];
+      $('host-suggestions').innerHTML = suggested
+        .map((h) => '<button type="button" class="chip mono" data-suggest="' + esc(h) + '">+ ' + esc(h) + '</button>')
+        .join('');
+      document.querySelectorAll('[data-suggest]').forEach((b) => {
+        b.onclick = () => {
+          const cur = $('s-hosts').value.trim();
+          const h = b.dataset.suggest;
+          if (!cur.includes(h)) $('s-hosts').value = cur ? cur + ', ' + h : h;
+        };
+      });
+    }
+
     async function refresh() {
       try {
         const [health, sec, ls, aud, auth] = await Promise.all([
@@ -291,6 +429,13 @@ export function renderAdminConsoleHtml() {
         state.passkeys = auth.passkeys || [];
         state.unlocked = Boolean(auth.authenticated);
         render();
+        if (state.unlocked && state.prefillName) {
+          $('add-form').classList.remove('hidden');
+          $('s-name').value = state.prefillName;
+          if (state.prefillHosts) $('s-hosts').value = state.prefillHosts;
+          updateHostSuggestions();
+          state.prefillName = '';
+        }
       } catch (err) {
         notify(err.message, 'err');
       }
@@ -298,7 +443,7 @@ export function renderAdminConsoleHtml() {
 
     async function enrollPasskey(label) {
       if (!window.PublicKeyCredential) {
-        throw new Error('Passkeys require HTTPS (Tailscale Serve) or localhost in a modern browser.');
+        throw new Error('Passkeys require HTTPS (Tailscale Serve) or localhost.');
       }
       const opts = await api('/auth/passkey/register/options', {
         method: 'POST',
@@ -339,10 +484,8 @@ export function renderAdminConsoleHtml() {
         }),
       });
       state.enrollToken = '';
-      if (location.search.includes('enroll=')) {
-        history.replaceState({}, '', location.pathname);
-      }
-      notify('Passkey registered! You can now unlock Secret Vault with your fingerprint.', 'ok');
+      if (location.search.includes('enroll=')) history.replaceState({}, '', location.pathname);
+      notify('Passkey registered! Unlocked with your fingerprint.', 'ok');
       await refresh();
     }
 
@@ -372,15 +515,24 @@ export function renderAdminConsoleHtml() {
           signature: bufToB64u(assertion.response.signature),
         }),
       });
-      notify('Unlocked with Fingerprint / Passkey (15 min session).', 'ok');
+      notify('Unlocked with Fingerprint (15 min session).', 'ok');
       await refresh();
     }
 
     function render() {
       const h = state.health;
+      const activeLeases = state.leases.filter((l) => l.active);
       $('status-line').textContent = h
-        ? 'Proxy: ' + h.proxyHost + ':' + h.proxyPort + ' · ' + state.secrets.length + ' secrets · ' + state.passkeys.length + ' passkey(s)' + (state.unlocked ? ' · UNLOCKED' : ' · LOCKED')
+        ? 'Proxy ' + h.proxyHost + ':' + h.proxyPort + ' · OS-isolated secret-vaultd'
         : 'Connecting…';
+
+      const pill = $('lock-pill');
+      pill.textContent = state.unlocked ? 'Unlocked' : 'Locked';
+      pill.className = 'status-dot ' + (state.unlocked ? 'unlocked' : 'locked');
+
+      $('tab-btn-secrets').textContent = 'Secrets (' + state.secrets.length + ')';
+      $('tab-btn-leases').textContent = 'Leases (' + activeLeases.length + ')';
+      $('tab-btn-passkeys').textContent = 'Passkeys (' + state.passkeys.length + ')';
 
       $('btn-lock').classList.toggle('hidden', !state.unlocked);
       $('enroll-card').classList.toggle('hidden', !state.enrollToken);
@@ -396,39 +548,51 @@ export function renderAdminConsoleHtml() {
       document.querySelectorAll('.tab').forEach((el) => el.classList.toggle('active', el.dataset.tab === state.tab));
 
       $('secrets-list').innerHTML = state.secrets.length === 0
-        ? '<div class="subtitle">No secrets stored in this daemon yet.</div>'
+        ? '<div class="subtitle">No secrets stored yet.</div>'
         : state.secrets.map((s) =>
-            '<div class="item"><div><div class="mono" style="font-weight:700">' + esc(s.name) + ' <span class="badge">' + esc(s.masked) + '</span></div><div>' +
-            (s.allowedHosts?.length ? s.allowedHosts.map((x) => '<span class="badge ok mono">' + esc(x) + '</span>').join('') : '<span class="badge warn">No proxy hosts</span>') +
-            '</div></div>' +
-            (state.unlocked ? '<div class="row"><button class="btn small secondary" data-edit-hosts="' + esc(s.name) + '">Hosts</button><button class="btn small danger" data-del-secret="' + esc(s.name) + '">Delete</button></div>' : '') +
+            '<div class="item"><div style="min-width:0"><div class="mono" style="font-weight:700">' + esc(s.name) + ' <span class="badge">' + esc(s.masked) + '</span></div><div>' +
+            (s.allowedHosts?.length
+              ? s.allowedHosts.map((x) => '<span class="badge host mono">' + esc(x) + '</span>').join('')
+              : '<span class="badge warn">No proxy hosts pinned</span>') +
+            '</div>' + (s.description ? '<div class="hint" style="margin-top:3px">' + esc(s.description) + '</div>' : '') + '</div>' +
+            (state.unlocked
+              ? '<div class="row"><button class="btn small secondary" data-edit-hosts="' + esc(s.name) + '">Hosts</button><button class="btn small secondary" data-rotate="' + esc(s.name) + '">Rotate</button><button class="btn small danger" data-del-secret="' + esc(s.name) + '">Delete</button></div>'
+              : '') +
             '</div>'
           ).join('');
 
-      const activeLeases = state.leases.filter((l) => l.active);
       $('leases-list').innerHTML = activeLeases.length === 0
-        ? '<div class="subtitle">No active leases.</div>'
+        ? '<div class="subtitle">No active proxy leases right now.</div>'
         : activeLeases.map((l) =>
-            '<div class="item"><div><div class="mono" style="font-weight:700">' + esc(l.secretName) + ' · ' + esc(l.leaseId) + '</div><div class="subtitle">Hosts: ' + esc((l.allowedHosts || []).join(', ')) + ' · uses: ' + esc(l.uses) + '</div></div>' +
+            '<div class="item"><div><div class="mono" style="font-weight:700">' + esc(l.secretName) + ' <span class="badge">' + esc(l.leaseId) + '</span></div><div class="hint">Hosts: ' + esc((l.allowedHosts || []).join(', ')) + ' · uses: ' + esc(l.uses) + '</div></div>' +
             '<button class="btn small danger" data-revoke="' + esc(l.leaseId) + '">Revoke</button></div>'
           ).join('');
 
       $('audit-list').innerHTML = state.audit.length === 0
-        ? '<div class="subtitle">No audit events yet.</div>'
-        : state.audit.slice(0, 20).map((e) =>
-            '<div class="item"><div><span class="badge ' + (e.action === 'BLOCKED_EXFIL' ? 'danger' : e.action === 'ALLOWED_SWAP' ? 'ok' : '') + '">' + esc(e.action) + '</span> <span class="mono">' + esc(e.secretName || '') + (e.targetHost ? ' → ' + esc(e.targetHost) : '') + '</span></div><div class="subtitle">' + esc(e.timestamp) + '</div></div>'
+        ? '<div class="subtitle">No proxy events recorded yet.</div>'
+        : state.audit.slice(0, 25).map((e) =>
+            '<div class="item"><div><span class="badge ' + (e.action === 'BLOCKED_EXFIL' ? 'danger' : e.action === 'ALLOWED_SWAP' ? 'ok' : '') + '">' + esc(e.action) + '</span> <span class="mono">' + esc(e.secretName || '') + (e.targetHost ? ' → ' + esc(e.targetHost) : '') + '</span></div><div class="hint">' + esc(new Date(e.timestamp).toLocaleTimeString()) + '</div></div>'
           ).join('');
 
       $('passkeys-list').innerHTML = state.passkeys.length === 0
-        ? '<div class="subtitle">No Passkeys enrolled yet. Run <code>sudo secret-vault-admin enroll-passkey</code> to get a 1-tap enrollment link for your phone.</div>'
+        ? '<div class="subtitle">No Passkeys registered yet. Run <code>sudo secret-vault-admin enroll-passkey</code> to register your fingerprint.</div>'
         : state.passkeys.map((p) =>
-            '<div class="item"><div><div style="font-weight:700">' + esc(p.label) + '</div><div class="subtitle mono">rpId: ' + esc(p.rpId) + ' · added: ' + esc(p.createdAt || '') + '</div></div>' +
+            '<div class="item"><div><div style="font-weight:700">' + esc(p.label) + '</div><div class="hint mono">rpId: ' + esc(p.rpId) + '</div></div>' +
             (state.unlocked ? '<button class="btn small danger" data-del-pk="' + esc(p.credentialId) + '">Remove</button>' : '') +
             '</div>'
           ).join('');
 
       document.querySelectorAll('[data-revoke]').forEach((b) => b.onclick = async () => {
         try { await api('/leases/' + encodeURIComponent(b.dataset.revoke), { method: 'DELETE' }); notify('Lease revoked.'); refresh(); } catch (e) { notify(e.message, 'err'); }
+      });
+      document.querySelectorAll('[data-rotate]').forEach((b) => b.onclick = () => {
+        const cur = state.secrets.find((s) => s.name === b.dataset.rotate);
+        $('add-form').classList.remove('hidden');
+        $('s-name').value = b.dataset.rotate;
+        $('s-hosts').value = (cur?.allowedHosts || []).join(', ');
+        $('s-desc').value = cur?.description || '';
+        $('s-value').focus();
+        updateHostSuggestions();
       });
       document.querySelectorAll('[data-del-secret]').forEach((b) => b.onclick = async () => {
         if (!confirm('Delete ' + b.dataset.delSecret + '?')) return;
@@ -441,7 +605,8 @@ export function renderAdminConsoleHtml() {
       });
       document.querySelectorAll('[data-edit-hosts]').forEach((b) => b.onclick = async () => {
         const cur = state.secrets.find((s) => s.name === b.dataset.editHosts);
-        const next = prompt('Allowed hosts for ' + b.dataset.editHosts + ' (comma-separated):', (cur?.allowedHosts || []).join(', '));
+        const suggested = (cur?.allowedHosts?.length ? cur.allowedHosts : (KNOWN_HOSTS[b.dataset.editHosts] || [])).join(', ');
+        const next = prompt('Allowed proxy hosts for ' + b.dataset.editHosts + ' (comma-separated):', suggested);
         if (next === null) return;
         try {
           const totpCode = state.health?.totp?.enabled ? (prompt('Enter 6-digit 2FA code:') || '') : undefined;
@@ -449,7 +614,7 @@ export function renderAdminConsoleHtml() {
             method: 'PATCH',
             body: JSON.stringify({ allowedHosts: next, totpCode }),
           });
-          notify('Updated hosts for ' + b.dataset.editHosts);
+          notify('Updated hosts for ' + b.dataset.editHosts + '.');
           refresh();
         } catch (e) { notify(e.message, 'err'); }
       });
@@ -460,12 +625,13 @@ export function renderAdminConsoleHtml() {
     }
 
     document.querySelectorAll('.tab').forEach((el) => el.onclick = () => { state.tab = el.dataset.tab; render(); });
+    $('s-name').addEventListener('input', updateHostSuggestions);
     $('btn-refresh').onclick = () => refresh();
     $('btn-lock').onclick = async () => {
       state.adminToken = '';
       sessionStorage.removeItem('sv_admin_token');
       await api('/auth/logout', { method: 'POST', body: '{}' }).catch(() => {});
-      notify('Vault Admin locked.', 'info');
+      notify('Vault locked.', 'info');
       refresh();
     };
     $('btn-enroll-passkey').onclick = () => enrollPasskey($('enroll-label').value).catch((e) => notify(e.message, 'err'));
@@ -482,7 +648,7 @@ export function renderAdminConsoleHtml() {
       if (!state.unlocked) notify('Invalid admin token.', 'err');
       else notify('Unlocked with admin token.', 'ok');
     };
-    $('btn-toggle-add').onclick = () => $('add-form').classList.toggle('hidden');
+    $('btn-toggle-add').onclick = () => { $('add-form').classList.toggle('hidden'); updateHostSuggestions(); };
     $('btn-cancel-add').onclick = () => $('add-form').classList.add('hidden');
     $('btn-save-secret').onclick = async () => {
       try {
@@ -498,7 +664,7 @@ export function renderAdminConsoleHtml() {
         });
         $('s-name').value = ''; $('s-value').value = ''; $('s-hosts').value = ''; $('s-desc').value = ''; $('s-totp').value = '';
         $('add-form').classList.add('hidden');
-        notify('Secret saved & encrypted.', 'ok');
+        notify('Secret encrypted & saved.', 'ok');
         refresh();
       } catch (e) { notify(e.message, 'err'); }
     };

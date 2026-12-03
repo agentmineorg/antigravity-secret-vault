@@ -7252,6 +7252,7 @@ var require_dist = __commonJS({
 });
 
 // src/server.mjs
+import { execFileSync } from "node:child_process";
 import fs2 from "node:fs";
 import os2 from "node:os";
 import path2 from "node:path";
@@ -22435,8 +22436,33 @@ function loadAppHtml() {
   const htmlPath = override && fs2.existsSync(override) ? override : path2.join(__dirname, "app.html");
   return fs2.readFileSync(htmlPath, "utf8");
 }
-function discoverDaemonUrl() {
-  if (process.env.SECRET_VAULT_DAEMON_URL) return process.env.SECRET_VAULT_DAEMON_URL;
+function detectTailscaleAdminUrl(controlPort) {
+  try {
+    const out = execFileSync("tailscale", ["serve", "status"], {
+      encoding: "utf8",
+      timeout: 700,
+      stdio: ["ignore", "pipe", "ignore"]
+    });
+    const lines = out.split(/\r?\n/);
+    let currentUrl = null;
+    for (const line of lines) {
+      const m = line.match(/^(https:\/\/[^\s]+)/);
+      if (m) currentUrl = m[1].replace(/\/$/, "");
+      if (currentUrl && line.includes(`127.0.0.1:${controlPort}`)) {
+        return currentUrl;
+      }
+    }
+  } catch {
+  }
+  return null;
+}
+function discoverDaemonInfo() {
+  if (process.env.SECRET_VAULT_DAEMON_URL) {
+    return {
+      controlUrl: process.env.SECRET_VAULT_DAEMON_URL,
+      publicAdminUrl: process.env.SECRET_VAULT_PUBLIC_URL || null
+    };
+  }
   const candidates = [
     "/run/secret-vaultd/daemon.json",
     path2.join(os2.homedir(), ".config", "antigravity-secret-vault", "daemon.json")
@@ -22445,18 +22471,39 @@ function discoverDaemonUrl() {
     if (!fs2.existsSync(file)) continue;
     try {
       const info = JSON.parse(fs2.readFileSync(file, "utf8"));
-      if (info?.controlUrl) return info.controlUrl;
+      if (info?.controlUrl) {
+        return {
+          controlUrl: info.controlUrl,
+          publicAdminUrl: info.publicAdminUrl || null
+        };
+      }
     } catch {
     }
   }
-  return null;
+  return { controlUrl: null, publicAdminUrl: null };
+}
+function discoverDaemonUrl() {
+  return discoverDaemonInfo().controlUrl;
 }
 async function queryDaemonSnapshot() {
-  const controlUrl = discoverDaemonUrl();
+  const { controlUrl, publicAdminUrl } = discoverDaemonInfo();
   if (!controlUrl) {
-    return { connected: false, controlUrl: null, proxyUrl: null, secrets: [], leases: [], audit: [], totp: null };
+    return {
+      connected: false,
+      controlUrl: null,
+      localAdminUrl: null,
+      publicAdminUrl: null,
+      proxyUrl: null,
+      passkeysCount: 0,
+      secrets: [],
+      leases: [],
+      audit: [],
+      totp: null
+    };
   }
   const base = controlUrl.replace(/\/$/, "");
+  const parsedCtrl = new URL(base);
+  const localAdminUrl = `http://localhost:${parsedCtrl.port || "48124"}`;
   try {
     const [healthRes, secretsRes, leasesRes, auditRes] = await Promise.all([
       fetch(`${base}/health`, { signal: AbortSignal.timeout(800) }),
@@ -22465,16 +22512,31 @@ async function queryDaemonSnapshot() {
       fetch(`${base}/audit?limit=40`, { signal: AbortSignal.timeout(800) })
     ]);
     if (!healthRes.ok) {
-      return { connected: false, controlUrl, proxyUrl: null, secrets: [], leases: [], audit: [], totp: null };
+      return {
+        connected: false,
+        controlUrl,
+        localAdminUrl,
+        publicAdminUrl,
+        proxyUrl: null,
+        passkeysCount: 0,
+        secrets: [],
+        leases: [],
+        audit: [],
+        totp: null
+      };
     }
     const health = await healthRes.json();
     const secretsData = secretsRes.ok ? await secretsRes.json() : { secrets: [] };
     const leasesData = leasesRes.ok ? await leasesRes.json() : { leases: [] };
     const auditData = auditRes.ok ? await auditRes.json() : { audit: [] };
+    const resolvedPublicUrl = publicAdminUrl || detectTailscaleAdminUrl(parsedCtrl.port || "48124");
     return {
       connected: true,
       controlUrl,
+      localAdminUrl,
+      publicAdminUrl: resolvedPublicUrl,
       proxyUrl: health.proxyHost && health.proxyPort ? `http://${health.proxyHost}:${health.proxyPort}` : null,
+      passkeysCount: Number(health.passkeysCount || 0),
       activeLeaseCount: health.activeLeaseCount || 0,
       secrets: secretsData.secrets || [],
       totp: secretsData.totp || health.totp || null,
@@ -22482,7 +22544,18 @@ async function queryDaemonSnapshot() {
       audit: auditData.audit || []
     };
   } catch {
-    return { connected: false, controlUrl, proxyUrl: null, secrets: [], leases: [], audit: [], totp: null };
+    return {
+      connected: false,
+      controlUrl,
+      localAdminUrl,
+      publicAdminUrl,
+      proxyUrl: null,
+      passkeysCount: 0,
+      secrets: [],
+      leases: [],
+      audit: [],
+      totp: null
+    };
   }
 }
 function getEffectiveMetadata(daemon) {

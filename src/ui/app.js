@@ -299,6 +299,41 @@ async function handleRevokeAllLeases() {
   }
 }
 
+function buildAdminLink(baseUrl, query = '') {
+  if (!baseUrl) return '';
+  return `${baseUrl.replace(/\/$/, '')}/${query ? `?${query}` : ''}`;
+}
+
+function renderDaemonBridgeBanner(query = '') {
+  const d = state.daemon;
+  if (!d?.connected) return '';
+  const phoneUrl = buildAdminLink(d.publicAdminUrl, query);
+  const localUrl = buildAdminLink(d.localAdminUrl || d.controlUrl, query);
+  return `
+    <div class="bridge-box">
+      <div class="bridge-top">
+        <div>
+          <div class="secret-name status-ok">OS-Isolated Daemon Active (secret-vaultd)</div>
+          <div class="hint">Raw secrets live outside your agent user (${d.passkeysCount || 0} Passkey${d.passkeysCount === 1 ? '' : 's'} enrolled). Approve edits with your fingerprint:</div>
+        </div>
+      </div>
+      <div class="btn-group" style="flex-wrap:wrap">
+        ${
+          phoneUrl
+            ? `<a class="btn small primary" style="text-decoration:none" href="${escapeHtml(phoneUrl)}" target="_blank" rel="noopener">Open Biometric Vault (Tailscale) ↗</a>`
+            : ''
+        }
+        ${
+          localUrl
+            ? `<a class="btn small secondary" style="text-decoration:none" href="${escapeHtml(localUrl)}" target="_blank" rel="noopener">Open Local Vault ↗</a>`
+            : ''
+        }
+        <button type="button" class="btn small secondary" id="bridge-refresh">Refresh</button>
+      </div>
+    </div>
+  `;
+}
+
 function renderRequestView(root) {
   const req = state.request || {
     name: '',
@@ -316,6 +351,11 @@ function renderRequestView(root) {
     : req.suggestedHosts?.length
       ? req.suggestedHosts.join(', ')
       : '';
+
+  const deepQuery = req.name
+    ? `add=${encodeURIComponent(req.name)}${defaultHosts ? `&hosts=${encodeURIComponent(defaultHosts)}` : ''}`
+    : '';
+  const isDaemonIsolated = Boolean(state.daemon?.connected);
 
   const lockIcon = `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>`;
   const shieldIcon = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="m9 12 2 2 4-4"/></svg>`;
@@ -337,6 +377,7 @@ function renderRequestView(root) {
 
       ${state.savedNotice ? `<div class="banner success">${escapeHtml(state.savedNotice.text)}</div>` : ''}
       ${state.error ? `<div class="banner danger">${escapeHtml(state.error)}</div>` : ''}
+      ${isDaemonIsolated ? renderDaemonBridgeBanner(deepQuery) : ''}
 
       <div class="form">
         <div class="field">
@@ -416,6 +457,7 @@ function renderRequestView(root) {
   const hostsEl = root.querySelector('#secret-hosts');
   const totpEl = root.querySelector('#req-totp');
 
+  root.querySelector('#bridge-refresh')?.addEventListener('click', () => refreshVault());
   root.querySelector('#switch-manage')?.addEventListener('click', () => {
     state.mode = 'manage';
     state.error = '';
@@ -458,23 +500,31 @@ function renderRequestView(root) {
 }
 
 function renderSecretsTab() {
-  const showForm = state.showAddForm || Boolean(state.editingName);
+  const isDaemon = Boolean(state.daemon?.connected);
+  const showForm = !isDaemon && (state.showAddForm || Boolean(state.editingName));
   const prefillName = state.editingName || '';
   const editingSecret = state.secrets.find((s) => s.name === prefillName);
-  const policySecret = state.secrets.find((s) => s.name === state.editingPolicyName);
+  const policySecret = !isDaemon ? state.secrets.find((s) => s.name === state.editingPolicyName) : null;
 
   const rows =
     state.secrets.length === 0
-      ? `<div class="empty">No secrets stored yet. Click <strong>+ Add Secret</strong> to store an API key with host-pinning protection.</div>`
+      ? `<div class="empty">No secrets stored yet.${
+          isDaemon
+            ? ' Open your Biometric Vault Console above to add secrets with your fingerprint.'
+            : ' Click <strong>+ Add Secret</strong> to store an API key with host-pinning protection.'
+        }</div>`
       : state.secrets
           .map((s) => {
             const hostBadges = s.allowedHosts?.length
               ? s.allowedHosts.map((h) => `<span class="host-badge mono">${escapeHtml(h)}</span>`).join('')
               : `<span class="warn-badge">No proxy hosts</span>`;
+            const isDaemonSecret = s.source === 'daemon' || isDaemon;
             return `
           <div class="secret-row">
             <div class="secret-info">
-              <div class="secret-name mono">${escapeHtml(s.name)}</div>
+              <div class="secret-name mono">${escapeHtml(s.name)} ${
+                isDaemonSecret ? `<span class="isolated-badge">secret-vaultd</span>` : ''
+              }</div>
               <div class="secret-meta">
                 <span class="mono mask-badge">${escapeHtml(s.masked)}</span>
                 ${hostBadges}
@@ -482,16 +532,25 @@ function renderSecretsTab() {
                 ${s.updatedAt ? `<span>· ${escapeHtml(formatDate(s.updatedAt))}</span>` : ''}
               </div>
             </div>
-            <div class="row-actions">
-              <button type="button" class="btn small secondary" data-policy="${escapeHtml(s.name)}">Hosts</button>
-              <button type="button" class="btn small secondary" data-replace="${escapeHtml(s.name)}">Rotate</button>
-              <button type="button" class="btn small danger-ghost" data-delete="${escapeHtml(s.name)}">Delete</button>
-            </div>
+            ${
+              isDaemonSecret
+                ? `<div class="row-actions">
+                     <a class="btn small secondary" style="text-decoration:none" href="${escapeHtml(
+                       buildAdminLink(state.daemon?.publicAdminUrl || state.daemon?.localAdminUrl, `add=${encodeURIComponent(s.name)}`)
+                     )}" target="_blank" rel="noopener">Manage ↗</a>
+                   </div>`
+                : `<div class="row-actions">
+                     <button type="button" class="btn small secondary" data-policy="${escapeHtml(s.name)}">Hosts</button>
+                     <button type="button" class="btn small secondary" data-replace="${escapeHtml(s.name)}">Rotate</button>
+                     <button type="button" class="btn small danger-ghost" data-delete="${escapeHtml(s.name)}">Delete</button>
+                   </div>`
+            }
           </div>`;
           })
           .join('');
 
   return `
+    ${isDaemon ? renderDaemonBridgeBanner() : ''}
     ${
       showForm
         ? `<div class="add-box">
@@ -728,7 +787,7 @@ function renderManageView(root) {
               : ''
           }
           ${
-            state.activeTab === 'secrets'
+            state.activeTab === 'secrets' && !state.daemon?.connected
               ? `<button type="button" class="btn small primary" id="toggle-add">${showForm ? 'Close' : '+ Add Secret'}</button>`
               : ''
           }
@@ -866,6 +925,7 @@ function renderManageView(root) {
     });
   });
 
+  root.querySelector('#bridge-refresh')?.addEventListener('click', () => refreshVault());
   root.querySelector('#refresh-daemon')?.addEventListener('click', () => refreshVault());
   root.querySelector('#revoke-all')?.addEventListener('click', () => handleRevokeAllLeases());
   root.querySelectorAll('[data-revoke]').forEach((btn) => {

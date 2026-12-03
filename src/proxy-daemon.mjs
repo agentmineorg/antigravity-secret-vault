@@ -18,7 +18,7 @@ import http from 'node:http';
 import https from 'node:https';
 import path from 'node:path';
 import tls from 'node:tls';
-import { renderAdminConsoleHtml } from './admin-ui.mjs';
+import { SECRET_VAULT_ICON_SVG, renderAdminConsoleHtml, renderWebManifest } from './admin-ui.mjs';
 import { LocalCertificateAuthority } from './ca.mjs';
 import { isHostAllowed, narrowAllowedHosts, normalizeTargetHost } from './host-policy.mjs';
 import {
@@ -767,6 +767,27 @@ export class SecretVaultProxyDaemon {
           'cache-control': 'no-store',
         });
         res.end(html);
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/manifest.webmanifest') {
+        const manifest = renderWebManifest();
+        res.writeHead(200, {
+          'content-type': 'application/manifest+json; charset=utf-8',
+          'content-length': Buffer.byteLength(manifest),
+          'cache-control': 'no-cache',
+        });
+        res.end(manifest);
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/icon.svg') {
+        res.writeHead(200, {
+          'content-type': 'image/svg+xml; charset=utf-8',
+          'content-length': Buffer.byteLength(SECRET_VAULT_ICON_SVG),
+          'cache-control': 'public, max-age=86400',
+        });
+        res.end(SECRET_VAULT_ICON_SVG);
         return;
       }
 
