@@ -27,11 +27,18 @@ if [[ ! -f "${DAEMON_SRC}" ]]; then
   exit 1
 fi
 
-NODE_BIN="$(command -v node || true)"
-if [[ -z "${NODE_BIN}" ]]; then
-  echo "Error: node (>= 20) not found in PATH." >&2
+NODE_SRC="${NODE_BIN:-$(command -v node || true)}"
+if [[ -z "${NODE_SRC}" && -n "${SUDO_USER:-}" ]]; then
+  SUDO_HOME="$(getent passwd "${SUDO_USER}" | cut -d: -f6 || true)"
+  if [[ -n "${SUDO_HOME}" ]]; then
+    NODE_SRC="$(ls -1 "${SUDO_HOME}"/.nvm/versions/node/v*/bin/node 2>/dev/null | sort -V | tail -n1 || true)"
+  fi
+fi
+if [[ -z "${NODE_SRC}" || ! -x "${NODE_SRC}" ]]; then
+  echo "Error: node (>= 20) not found. Pass NODE_BIN=\$(which node) sudo -E $0" >&2
   exit 1
 fi
+NODE_SRC="$(readlink -f "${NODE_SRC}")"
 
 VAULT_USER="secret-vaultd"
 INSTALL_DIR="/usr/local/lib/antigravity-secret-vault"
@@ -46,12 +53,25 @@ if ! id -u "${VAULT_USER}" >/dev/null 2>&1; then
   useradd --system --no-create-home --shell /usr/sbin/nologin "${VAULT_USER}"
 fi
 
-echo "[2/5] Installing read-only daemon & admin CLI bundles into ${INSTALL_DIR}..."
-install -d -m 0755 "${INSTALL_DIR}"
-install -m 0755 "${DAEMON_SRC}" "${INSTALL_DIR}/secret-vault-daemon.mjs"
+echo "[2/5] Installing root-owned Node runtime, daemon & admin CLI into ${INSTALL_DIR}..."
+install -d -o root -g root -m 0755 "${INSTALL_DIR}"
+# Copy node binary into root-owned directory if it lives under /home (prevents user tampering & works with ProtectHome=yes)
+if [[ "${NODE_SRC}" == /home/* ]]; then
+  install -o root -g root -m 0755 "${NODE_SRC}" "${INSTALL_DIR}/node"
+  NODE_BIN="${INSTALL_DIR}/node"
+else
+  NODE_BIN="${NODE_SRC}"
+fi
+install -o root -g root -m 0755 "${DAEMON_SRC}" "${INSTALL_DIR}/secret-vault-daemon.mjs"
 if [[ -f "${ROOT}/scripts/secret-vault-admin.mjs" ]]; then
-  install -m 0755 "${ROOT}/scripts/secret-vault-admin.mjs" "${INSTALL_DIR}/secret-vault-admin.mjs"
-  ln -sf "${INSTALL_DIR}/secret-vault-admin.mjs" /usr/local/bin/secret-vault-admin
+  install -o root -g root -m 0755 "${ROOT}/scripts/secret-vault-admin.mjs" "${INSTALL_DIR}/secret-vault-admin.mjs"
+  cat > /usr/local/bin/secret-vault-admin <<WRAP
+#!/usr/bin/env bash
+set -euo pipefail
+exec "${NODE_BIN}" "${INSTALL_DIR}/secret-vault-admin.mjs" "\$@"
+WRAP
+  chown root:root /usr/local/bin/secret-vault-admin
+  chmod 0755 /usr/local/bin/secret-vault-admin
 fi
 
 echo "[3/5] Creating isolated vault directory ${DATA_DIR} (0700 ${VAULT_USER})..."
