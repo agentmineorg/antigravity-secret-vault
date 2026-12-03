@@ -63,7 +63,7 @@ Deterministic Local HTTPS MITM Proxy (ephemeral OR OS-isolated secret-vaultd)
 ## Quick Install
 
 ```bash
-agy plugin install https://github.com/g8d3/antigravity-secret-vault
+agy plugin install https://github.com/agentmineorg/antigravity-secret-vault
 ```
 
 ---

@@ -11,11 +11,11 @@
     "List which secrets are currently configured in Secret Vault"
   ],
   "author": {
-    "name": "g8d3",
-    "url": "https://github.com/g8d3"
+    "name": "AgentMine",
+    "url": "https://github.com/agentmineorg"
   },
-  "homepage": "https://github.com/g8d3/antigravity-secret-vault#readme",
-  "repository": "https://github.com/g8d3/antigravity-secret-vault",
+  "homepage": "https://github.com/agentmineorg/antigravity-secret-vault#readme",
+  "repository": "https://github.com/agentmineorg/antigravity-secret-vault",
   "license": "MIT",
   "keywords": [
     "secrets",
