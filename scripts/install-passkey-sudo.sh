@@ -80,30 +80,29 @@ if [[ ! -f "${PAM_BACKUP}" ]]; then
   echo "Backed up original ${PAM_SUDO} to ${PAM_BACKUP}"
 fi
 
-PAM_LINE="auth    sufficient    pam_exec.so stdout ${PAM_WRAPPER}"
-if ! grep -Fq "${PAM_WRAPPER}" "${PAM_SUDO}"; then
-  TMP_PAM="$(mktemp)"
-  awk -v line="${PAM_LINE}" '
-    !inserted && /^@include[[:space:]]+common-auth/ {
-      print "# Antigravity Secret Vault: biometric Passkey sudo approval (falls back to password)"
+PAM_LINE="auth    sufficient    pam_exec.so seteuid stdout ${NODE_BIN} ${INSTALL_DIR}/pam-passkey-sudo.mjs"
+TMP_PAM="$(mktemp)"
+# Remove any previous secret-vault pam-passkey-sudo line so re-runs upgrade cleanly
+grep -v 'pam-passkey-sudo' "${PAM_SUDO}" | grep -v '# Antigravity Secret Vault: biometric Passkey sudo' > "${TMP_PAM}.clean"
+awk -v line="${PAM_LINE}" '
+  !inserted && /^@include[[:space:]]+common-auth/ {
+    print "# Antigravity Secret Vault: biometric Passkey sudo approval (falls back to password)"
+    print line
+    inserted = 1
+  }
+  { print }
+  END {
+    if (!inserted) {
+      print "# Antigravity Secret Vault: biometric Passkey sudo approval"
       print line
-      inserted = 1
     }
-    { print }
-    END {
-      if (!inserted) {
-        print "# Antigravity Secret Vault: biometric Passkey sudo approval"
-        print line
-      }
-    }
-  ' "${PAM_SUDO}" > "${TMP_PAM}"
-  chown root:root "${TMP_PAM}"
-  chmod 0644 "${TMP_PAM}"
-  mv "${TMP_PAM}" "${PAM_SUDO}"
-  echo "Enabled Passkey approval in ${PAM_SUDO}"
-else
-  echo "Passkey approval already present in ${PAM_SUDO}"
-fi
+  }
+' "${TMP_PAM}.clean" > "${TMP_PAM}"
+rm -f "${TMP_PAM}.clean"
+chown root:root "${TMP_PAM}"
+chmod 0644 "${TMP_PAM}"
+mv "${TMP_PAM}" "${PAM_SUDO}"
+echo "Enabled Passkey approval (with seteuid) in ${PAM_SUDO}"
 
 echo "[4/5] Enforcing per-command sudo approval (Defaults timestamp_timeout=0)..."
 TMP_SUDOERS="$(mktemp)"
