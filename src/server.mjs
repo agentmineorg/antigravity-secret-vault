@@ -53,19 +53,21 @@ function discoverDaemonUrl() {
 async function queryDaemonSnapshot() {
   const controlUrl = discoverDaemonUrl();
   if (!controlUrl) {
-    return { connected: false, controlUrl: null, proxyUrl: null, leases: [], audit: [] };
+    return { connected: false, controlUrl: null, proxyUrl: null, secrets: [], leases: [], audit: [], totp: null };
   }
   const base = controlUrl.replace(/\/$/, '');
   try {
-    const [healthRes, leasesRes, auditRes] = await Promise.all([
+    const [healthRes, secretsRes, leasesRes, auditRes] = await Promise.all([
       fetch(`${base}/health`, { signal: AbortSignal.timeout(800) }),
+      fetch(`${base}/secrets`, { signal: AbortSignal.timeout(800) }),
       fetch(`${base}/leases`, { signal: AbortSignal.timeout(800) }),
       fetch(`${base}/audit?limit=40`, { signal: AbortSignal.timeout(800) }),
     ]);
     if (!healthRes.ok) {
-      return { connected: false, controlUrl, proxyUrl: null, leases: [], audit: [] };
+      return { connected: false, controlUrl, proxyUrl: null, secrets: [], leases: [], audit: [], totp: null };
     }
     const health = await healthRes.json();
+    const secretsData = secretsRes.ok ? await secretsRes.json() : { secrets: [] };
     const leasesData = leasesRes.ok ? await leasesRes.json() : { leases: [] };
     const auditData = auditRes.ok ? await auditRes.json() : { audit: [] };
     return {
@@ -73,12 +75,24 @@ async function queryDaemonSnapshot() {
       controlUrl,
       proxyUrl: health.proxyHost && health.proxyPort ? `http://${health.proxyHost}:${health.proxyPort}` : null,
       activeLeaseCount: health.activeLeaseCount || 0,
+      secrets: secretsData.secrets || [],
+      totp: secretsData.totp || health.totp || null,
       leases: leasesData.leases || [],
       audit: auditData.audit || [],
     };
   } catch {
-    return { connected: false, controlUrl, proxyUrl: null, leases: [], audit: [] };
+    return { connected: false, controlUrl, proxyUrl: null, secrets: [], leases: [], audit: [], totp: null };
   }
+}
+
+function getEffectiveMetadata(daemon) {
+  const local = store.listMetadata();
+  if (!daemon?.connected || !Array.isArray(daemon.secrets)) return local;
+  const byName = new Map(local.map((s) => [s.name, s]));
+  for (const s of daemon.secrets) {
+    byName.set(s.name, { ...s, source: 'daemon' });
+  }
+  return [...byName.values()].sort((a, b) => a.name.localeCompare(b.name));
 }
 
 const dataDir = parseDataDir(process.argv.slice(2));
@@ -86,7 +100,7 @@ const store = new SecretVaultStore(dataDir);
 
 const server = new McpServer({
   name: 'secret-vault',
-  version: '0.4.0',
+  version: '0.5.0',
 });
 
 // 1. Register the single-file MCP App HTML resource
@@ -175,9 +189,15 @@ server.registerTool(
       suggestedHosts = suggestAllowedHosts(cleanName);
     }
 
-    const secrets = store.listMetadata();
-    const totp = store.getTotpStatus();
     const daemon = await queryDaemonSnapshot();
+    const secrets = getEffectiveMetadata(daemon);
+    const totp = daemon.connected && daemon.totp ? daemon.totp : store.getTotpStatus();
+    if (cleanName && (!existing || !existing.exists)) {
+      const fromDaemon = secrets.find((s) => s.name === cleanName);
+      if (fromDaemon) {
+        existing = { exists: true, ...fromDaemon };
+      }
+    }
 
     const structuredContent = {
       mode: 'request',
@@ -238,9 +258,15 @@ server.registerTool(
     },
   },
   async (args = {}) => {
-    const secrets = store.listMetadata();
-    const totp = store.getTotpStatus();
     const daemon = await queryDaemonSnapshot();
+    const secrets = getEffectiveMetadata(daemon);
+    const totp = daemon.connected && daemon.totp ? daemon.totp : store.getTotpStatus();
+    if (cleanName && (!existing || !existing.exists)) {
+      const fromDaemon = secrets.find((s) => s.name === cleanName);
+      if (fromDaemon) {
+        existing = { exists: true, ...fromDaemon };
+      }
+    }
     const highlight = args?.highlight ? normalizeSecretName(args.highlight) : '';
     return {
       content: [
@@ -426,9 +452,15 @@ server.registerTool(
     },
   },
   async () => {
-    const secrets = store.listMetadata();
-    const totp = store.getTotpStatus();
     const daemon = await queryDaemonSnapshot();
+    const secrets = getEffectiveMetadata(daemon);
+    const totp = daemon.connected && daemon.totp ? daemon.totp : store.getTotpStatus();
+    if (cleanName && (!existing || !existing.exists)) {
+      const fromDaemon = secrets.find((s) => s.name === cleanName);
+      if (fromDaemon) {
+        existing = { exists: true, ...fromDaemon };
+      }
+    }
     return {
       content: [{ type: 'text', text: `${secrets.length} secrets` }],
       structuredContent: {

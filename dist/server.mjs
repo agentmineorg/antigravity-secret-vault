@@ -21928,8 +21928,8 @@ function decryptPayloadWithAad(encryptedPayload, aadLabel, keyBuf) {
   return pt.toString("utf8");
 }
 function encryptSecretValue(plaintext, name, keyBuf) {
-  const cleanName = validateSecretName(normalizeSecretName(name));
-  return encryptPayloadWithAad(plaintext, cleanName, keyBuf);
+  const cleanName2 = validateSecretName(normalizeSecretName(name));
+  return encryptPayloadWithAad(plaintext, cleanName2, keyBuf);
 }
 function resolveVaultFile(dataDirArg) {
   const dir = dataDirArg && String(dataDirArg).trim() ? String(dataDirArg).trim() : DEFAULT_DATA_DIR;
@@ -22015,11 +22015,11 @@ function migrateVaultToEncrypted(vaultPath) {
       continue;
     }
     if (entry.value) {
-      const cleanName = validateSecretName(normalizeSecretName(rawName));
+      const cleanName2 = validateSecretName(normalizeSecretName(rawName));
       const cleanVal = String(entry.value).trim();
       if (cleanVal) {
-        nextSecrets[cleanName] = buildEncryptedEntry(
-          cleanName,
+        nextSecrets[cleanName2] = buildEncryptedEntry(
+          cleanName2,
           cleanVal,
           entry.description || "",
           entry.updatedAt || (/* @__PURE__ */ new Date()).toISOString(),
@@ -22133,8 +22133,8 @@ var SecretVaultStore = class {
     const data = readRawVault(this.vaultPath);
     const keyBuf = loadOrCreateMasterKey(this.vaultPath, { createIfMissing: true });
     const keyId = data.keyId || computeKeyId(keyBuf);
-    const existing = Array.isArray(data.security?.passkeys) ? data.security.passkeys : [];
-    const filtered = existing.filter((p) => p.credentialId !== credentialId);
+    const existing2 = Array.isArray(data.security?.passkeys) ? data.security.passkeys : [];
+    const filtered = existing2.filter((p) => p.credentialId !== credentialId);
     const now = (/* @__PURE__ */ new Date()).toISOString();
     filtered.push({
       credentialId,
@@ -22323,19 +22323,19 @@ var SecretVaultStore = class {
       );
     }
     const nextSecrets = {};
-    for (const [k, existing] of Object.entries(data.secrets)) {
-      if (!existing || typeof existing !== "object") continue;
-      if (existing.encrypted && !existing.value) {
-        nextSecrets[k] = existing;
-      } else if (existing.value) {
+    for (const [k, existing2] of Object.entries(data.secrets)) {
+      if (!existing2 || typeof existing2 !== "object") continue;
+      if (existing2.encrypted && !existing2.value) {
+        nextSecrets[k] = existing2;
+      } else if (existing2.value) {
         const cleanK = validateSecretName(normalizeSecretName(k));
         nextSecrets[cleanK] = buildEncryptedEntry(
           cleanK,
-          String(existing.value).trim(),
-          existing.description || "",
-          existing.updatedAt || (/* @__PURE__ */ new Date()).toISOString(),
+          String(existing2.value).trim(),
+          existing2.description || "",
+          existing2.updatedAt || (/* @__PURE__ */ new Date()).toISOString(),
           keyBuf,
-          existing.allowedHosts || []
+          existing2.allowedHosts || []
         );
       }
     }
@@ -22366,15 +22366,15 @@ var SecretVaultStore = class {
       this.requireTotpIfEnabled(totpCode);
     }
     const data = readRawVault(this.vaultPath);
-    const existing = data.secrets[name];
-    if (!existing) {
+    const existing2 = data.secrets[name];
+    if (!existing2) {
       throw new Error(`Secret ${name} not found in Secret Vault.`);
     }
-    const nextHosts = allowedHosts !== void 0 ? normalizeHostList(allowedHosts) : existing.allowedHosts || [];
-    const nextDesc = description !== void 0 ? String(description ?? "").trim() : existing.description || "";
+    const nextHosts = allowedHosts !== void 0 ? normalizeHostList(allowedHosts) : existing2.allowedHosts || [];
+    const nextDesc = description !== void 0 ? String(description ?? "").trim() : existing2.description || "";
     const updatedAt = (/* @__PURE__ */ new Date()).toISOString();
     data.secrets[name] = {
-      ...existing,
+      ...existing2,
       allowedHosts: nextHosts,
       description: nextDesc,
       updatedAt
@@ -22389,7 +22389,7 @@ var SecretVaultStore = class {
     return {
       ok: true,
       name,
-      masked: existing.masked || "\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022",
+      masked: existing2.masked || "\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022",
       description: nextDesc,
       allowedHosts: nextHosts,
       updatedAt
@@ -22454,19 +22454,21 @@ function discoverDaemonUrl() {
 async function queryDaemonSnapshot() {
   const controlUrl = discoverDaemonUrl();
   if (!controlUrl) {
-    return { connected: false, controlUrl: null, proxyUrl: null, leases: [], audit: [] };
+    return { connected: false, controlUrl: null, proxyUrl: null, secrets: [], leases: [], audit: [], totp: null };
   }
   const base = controlUrl.replace(/\/$/, "");
   try {
-    const [healthRes, leasesRes, auditRes] = await Promise.all([
+    const [healthRes, secretsRes, leasesRes, auditRes] = await Promise.all([
       fetch(`${base}/health`, { signal: AbortSignal.timeout(800) }),
+      fetch(`${base}/secrets`, { signal: AbortSignal.timeout(800) }),
       fetch(`${base}/leases`, { signal: AbortSignal.timeout(800) }),
       fetch(`${base}/audit?limit=40`, { signal: AbortSignal.timeout(800) })
     ]);
     if (!healthRes.ok) {
-      return { connected: false, controlUrl, proxyUrl: null, leases: [], audit: [] };
+      return { connected: false, controlUrl, proxyUrl: null, secrets: [], leases: [], audit: [], totp: null };
     }
     const health = await healthRes.json();
+    const secretsData = secretsRes.ok ? await secretsRes.json() : { secrets: [] };
     const leasesData = leasesRes.ok ? await leasesRes.json() : { leases: [] };
     const auditData = auditRes.ok ? await auditRes.json() : { audit: [] };
     return {
@@ -22474,18 +22476,29 @@ async function queryDaemonSnapshot() {
       controlUrl,
       proxyUrl: health.proxyHost && health.proxyPort ? `http://${health.proxyHost}:${health.proxyPort}` : null,
       activeLeaseCount: health.activeLeaseCount || 0,
+      secrets: secretsData.secrets || [],
+      totp: secretsData.totp || health.totp || null,
       leases: leasesData.leases || [],
       audit: auditData.audit || []
     };
   } catch {
-    return { connected: false, controlUrl, proxyUrl: null, leases: [], audit: [] };
+    return { connected: false, controlUrl, proxyUrl: null, secrets: [], leases: [], audit: [], totp: null };
   }
+}
+function getEffectiveMetadata(daemon) {
+  const local = store.listMetadata();
+  if (!daemon?.connected || !Array.isArray(daemon.secrets)) return local;
+  const byName = new Map(local.map((s) => [s.name, s]));
+  for (const s of daemon.secrets) {
+    byName.set(s.name, { ...s, source: "daemon" });
+  }
+  return [...byName.values()].sort((a, b) => a.name.localeCompare(b.name));
 }
 var dataDir = parseDataDir(process.argv.slice(2));
 var store = new SecretVaultStore(dataDir);
 var server = new McpServer({
   name: "secret-vault",
-  version: "0.4.0"
+  version: "0.5.0"
 });
 server.registerResource(
   "secret-vault-app",
@@ -22536,34 +22549,40 @@ server.registerTool(
     }
   },
   async (args = {}) => {
-    const cleanName = args.name ? normalizeSecretName(args.name) : "";
-    let existing = null;
-    if (cleanName) {
+    const cleanName2 = args.name ? normalizeSecretName(args.name) : "";
+    let existing2 = null;
+    if (cleanName2) {
       try {
-        existing = store.has(cleanName);
+        existing2 = store.has(cleanName2);
       } catch {
-        existing = null;
+        existing2 = null;
       }
     }
     let suggestedHosts = [];
     try {
-      suggestedHosts = args.suggested_hosts?.length ? normalizeHostList(args.suggested_hosts) : suggestAllowedHosts(cleanName);
+      suggestedHosts = args.suggested_hosts?.length ? normalizeHostList(args.suggested_hosts) : suggestAllowedHosts(cleanName2);
     } catch {
-      suggestedHosts = suggestAllowedHosts(cleanName);
+      suggestedHosts = suggestAllowedHosts(cleanName2);
     }
-    const secrets = store.listMetadata();
-    const totp = store.getTotpStatus();
     const daemon = await queryDaemonSnapshot();
+    const secrets = getEffectiveMetadata(daemon);
+    const totp = daemon.connected && daemon.totp ? daemon.totp : store.getTotpStatus();
+    if (cleanName2 && (!existing2 || !existing2.exists)) {
+      const fromDaemon = secrets.find((s) => s.name === cleanName2);
+      if (fromDaemon) {
+        existing2 = { exists: true, ...fromDaemon };
+      }
+    }
     const structuredContent = {
       mode: "request",
       request: {
-        name: cleanName,
-        label: args.label || (cleanName ? `Enter ${cleanName}` : "Add a secret"),
+        name: cleanName2,
+        label: args.label || (cleanName2 ? `Enter ${cleanName2}` : "Add a secret"),
         description: args.description || "Encrypted at rest with AES-256-GCM (0600). Supports host-pinned proxy mode so agents never see raw keys.",
         placeholder: args.placeholder || "Paste secret value\u2026",
-        exists: Boolean(existing?.exists),
-        masked: existing?.masked || null,
-        allowedHosts: existing?.allowedHosts || [],
+        exists: Boolean(existing2?.exists),
+        masked: existing2?.masked || null,
+        allowedHosts: existing2?.allowedHosts || [],
         suggestedHosts
       },
       secrets,
@@ -22571,7 +22590,7 @@ server.registerTool(
       daemon,
       vaultPath: store.vaultPath
     };
-    const statusLine = existing?.exists ? `Opened the secure Secret Vault prompt for ${cleanName} (currently stored as ${existing.masked}; user can replace it or adjust allowed hosts in the card).` : cleanName ? `Opened the secure Secret Vault prompt for ${cleanName}. Wait for the user to save it in the card.` : "Opened the secure Secret Vault prompt inline. Wait for the user to save a secret.";
+    const statusLine = existing2?.exists ? `Opened the secure Secret Vault prompt for ${cleanName2} (currently stored as ${existing2.masked}; user can replace it or adjust allowed hosts in the card).` : cleanName2 ? `Opened the secure Secret Vault prompt for ${cleanName2}. Wait for the user to save it in the card.` : "Opened the secure Secret Vault prompt inline. Wait for the user to save a secret.";
     return {
       content: [{ type: "text", text: statusLine }],
       structuredContent
@@ -22599,9 +22618,15 @@ server.registerTool(
     }
   },
   async (args = {}) => {
-    const secrets = store.listMetadata();
-    const totp = store.getTotpStatus();
     const daemon = await queryDaemonSnapshot();
+    const secrets = getEffectiveMetadata(daemon);
+    const totp = daemon.connected && daemon.totp ? daemon.totp : store.getTotpStatus();
+    if (cleanName && (!existing || !existing.exists)) {
+      const fromDaemon = secrets.find((s) => s.name === cleanName);
+      if (fromDaemon) {
+        existing = { exists: true, ...fromDaemon };
+      }
+    }
     const highlight = args?.highlight ? normalizeSecretName(args.highlight) : "";
     return {
       content: [
@@ -22768,9 +22793,15 @@ server.registerTool(
     }
   },
   async () => {
-    const secrets = store.listMetadata();
-    const totp = store.getTotpStatus();
     const daemon = await queryDaemonSnapshot();
+    const secrets = getEffectiveMetadata(daemon);
+    const totp = daemon.connected && daemon.totp ? daemon.totp : store.getTotpStatus();
+    if (cleanName && (!existing || !existing.exists)) {
+      const fromDaemon = secrets.find((s) => s.name === cleanName);
+      if (fromDaemon) {
+        existing = { exists: true, ...fromDaemon };
+      }
+    }
     return {
       content: [{ type: "text", text: `${secrets.length} secrets` }],
       structuredContent: {
