@@ -261,12 +261,6 @@ server.registerTool(
     const daemon = await queryDaemonSnapshot();
     const secrets = getEffectiveMetadata(daemon);
     const totp = daemon.connected && daemon.totp ? daemon.totp : store.getTotpStatus();
-    if (cleanName && (!existing || !existing.exists)) {
-      const fromDaemon = secrets.find((s) => s.name === cleanName);
-      if (fromDaemon) {
-        existing = { exists: true, ...fromDaemon };
-      }
-    }
     const highlight = args?.highlight ? normalizeSecretName(args.highlight) : '';
     return {
       content: [
@@ -281,7 +275,7 @@ server.registerTool(
         secrets,
         totp,
         daemon,
-        vaultPath: store.vaultPath,
+        vaultPath: daemon.connected ? `daemon (${daemon.controlUrl})` : store.vaultPath,
       },
     };
   }
@@ -297,7 +291,9 @@ server.registerTool(
     inputSchema: {},
   },
   async () => {
-    const secrets = store.listMetadata();
+    const daemon = await queryDaemonSnapshot();
+    const secrets = getEffectiveMetadata(daemon);
+    const totp = daemon.connected && daemon.totp ? daemon.totp : store.getTotpStatus();
     const summary =
       secrets.length === 0
         ? 'No secrets stored in Secret Vault yet.'
@@ -309,7 +305,7 @@ server.registerTool(
             .join('\n');
     return {
       content: [{ type: 'text', text: summary }],
-      structuredContent: { secrets, count: secrets.length, totp: store.getTotpStatus() },
+      structuredContent: { secrets, count: secrets.length, totp, daemonConnected: daemon.connected },
     };
   }
 );
@@ -325,10 +321,13 @@ server.registerTool(
     },
   },
   async ({ name }) => {
-    const info = store.has(name);
+    const clean = validateSecretName(normalizeSecretName(name));
+    const daemon = await queryDaemonSnapshot();
+    const daemonHit = daemon.connected ? (daemon.secrets || []).find((s) => s.name === clean) : null;
+    const info = daemonHit ? { exists: true, ...daemonHit } : store.has(clean);
     const proxyHint = info.allowedHosts?.length
       ? ` Allowed hosts: [${info.allowedHosts.join(', ')}] — use "secret-vault-run --proxy --secret ${info.name} -- <cmd>" so the process never touches the raw key.`
-      : ` No allowed_hosts configured yet — use "secret-vault-run --secret ${info.name} -- <cmd>" (or ask the user to pin hosts in Secret Vault UI for --proxy mode).`;
+      : ` No allowed_hosts configured yet — pin allowed hosts in Secret Vault Admin to use --proxy mode.`;
     const text = info.exists
       ? `Secret ${info.name} is stored (${info.masked}).${proxyHint}`
       : `Secret ${info.name} is NOT stored yet. Call request_secret to let the user enter it securely.`;
@@ -455,19 +454,13 @@ server.registerTool(
     const daemon = await queryDaemonSnapshot();
     const secrets = getEffectiveMetadata(daemon);
     const totp = daemon.connected && daemon.totp ? daemon.totp : store.getTotpStatus();
-    if (cleanName && (!existing || !existing.exists)) {
-      const fromDaemon = secrets.find((s) => s.name === cleanName);
-      if (fromDaemon) {
-        existing = { exists: true, ...fromDaemon };
-      }
-    }
     return {
       content: [{ type: 'text', text: `${secrets.length} secrets` }],
       structuredContent: {
         secrets,
         totp,
         daemon,
-        vaultPath: store.vaultPath,
+        vaultPath: daemon.connected ? `daemon (${daemon.controlUrl})` : store.vaultPath,
       },
     };
   }
